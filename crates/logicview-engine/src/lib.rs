@@ -371,10 +371,14 @@ impl Engine {
             Ok(devices) => devices,
             Err(err) => {
                 tracing::warn!("USB scan failed: {err}");
-                logicview_capture::demo_pods()
+                let mut devices: Vec<DeviceInfo> = logicview_capture::demo_pods()
                     .iter()
                     .map(|pod| demo_device_info(pod.id))
-                    .collect()
+                    .collect();
+                for port in self.list_serial_ports().await {
+                    devices.push(serial_device_info(&port.id, &port.name));
+                }
+                devices
             }
         }
     }
@@ -396,12 +400,43 @@ impl Engine {
                 super_speed: pod.super_speed,
             });
         }
+        // Serial sniffers are first-class collection devices alongside pods/demos.
+        for port in self.list_serial_ports().await {
+            devices.push(serial_device_info(&port.id, &port.name));
+        }
         Ok(hardware_before_demo(devices))
     }
 
-    /// Selects a demo or opens a verified hardware model and installs its channels in the active
-    /// session.
+    /// Selects a demo, serial sniffer, or opens a verified hardware model and installs its
+    /// channels in the active session.
     pub async fn connect(&self, id: &str) -> Result<DeviceInfo, EngineError> {
+        if let Some(port) = serial_port_from_device_id(id) {
+            let ports = self.list_serial_ports().await;
+            let name = ports
+                .iter()
+                .find(|item| item.id == port)
+                .map(|item| item.name.clone())
+                .unwrap_or_else(|| port.to_string());
+            let mut state = self.shared.state.lock().await;
+            let active = state.active;
+            let slot = state
+                .slots
+                .get_mut(active)
+                .ok_or_else(|| EngineError::UnknownSession("active".into()))?;
+            if slot.session.phase.is_active() {
+                return Err(logicview_capture::CaptureError::Busy.into());
+            }
+            install_empty_logic(slot);
+            slot.devices.push(BoundDevice {
+                id: id.to_string(),
+                name: format!("Sniff {name}"),
+                kind: "serial".into(),
+                super_speed: false,
+            });
+            sync_serial_ports_from_devices(slot);
+            state.device = id.into();
+            return Ok(serial_device_info(port, &name));
+        }
         if demo_pod(id).is_some() {
             self.set_active_devices(&[id.to_string()]).await?;
             let mut state = self.shared.state.lock().await;
@@ -459,12 +494,15 @@ impl Engine {
         )))
     }
 
-    /// Adds a demo pod, or a second tested USB pod, to a stopped session.
+    /// Adds a demo pod, serial sniffer, or a second tested USB pod, to a stopped session.
     pub async fn attach_device(
         &self,
         id: Option<&str>,
         device_id: &str,
     ) -> Result<Status, EngineError> {
+        if let Some(port) = serial_port_from_device_id(device_id) {
+            return self.attach_serial(id, port).await;
+        }
         if let Some(pid) = usb_product_id(device_id) {
             return self.attach_usb(id, device_id, pid).await;
         }
@@ -476,7 +514,10 @@ impl Engine {
         if slot.session.phase.is_active() {
             return Err(logicview_capture::CaptureError::Busy.into());
         }
-        if slot.devices.iter().any(|device| device.kind != "demo") {
+        if logic_devices(&slot.devices)
+            .iter()
+            .any(|device| device.kind != "demo")
+        {
             return Err(EngineError::Device(
                 "this session is on a USB pod; stacking a demo onto it is not supported".into(),
             ));
@@ -484,13 +525,46 @@ impl Engine {
         if slot.devices.iter().any(|device| device.id == device_id) {
             return Ok(slot.status(true));
         }
-        let mut ids: Vec<String> = slot
-            .devices
+        let serials = take_serial_devices(slot);
+        let mut ids: Vec<String> = logic_devices(&slot.devices)
             .iter()
             .map(|device| device.id.clone())
             .collect();
         ids.push(pod.id.to_string());
-        install_demo_ids(slot, &ids)?;
+        if ids.is_empty() {
+            install_empty_logic(slot);
+        } else {
+            install_demo_ids(slot, &ids)?;
+        }
+        restore_serial_devices(slot, serials);
+        Ok(slot.status(true))
+    }
+
+    async fn attach_serial(&self, id: Option<&str>, port: &str) -> Result<Status, EngineError> {
+        let ports = self.list_serial_ports().await;
+        let name = ports
+            .iter()
+            .find(|item| item.id == port)
+            .map(|item| item.name.clone())
+            .unwrap_or_else(|| port.to_string());
+        let mut state = self.shared.state.lock().await;
+        let id = self.resolve(&state, id)?;
+        let slot = state.slot_mut(&id)?;
+        if slot.session.phase.is_active() {
+            return Err(logicview_capture::CaptureError::Busy.into());
+        }
+        let device_id = serial_device_id(port);
+        if slot.devices.iter().any(|device| device.id == device_id) {
+            sync_serial_ports_from_devices(slot);
+            return Ok(slot.status(true));
+        }
+        slot.devices.push(BoundDevice {
+            id: device_id,
+            name: format!("Sniff {name}"),
+            kind: "serial".into(),
+            super_speed: false,
+        });
+        sync_serial_ports_from_devices(slot);
         Ok(slot.status(true))
     }
 
@@ -527,7 +601,11 @@ impl Engine {
         let session = self.resolve(&state, id)?;
         let slot = state.slot_mut(&session)?;
         refuse_usb_attach(slot, pid)?;
-        let mut devices = slot.devices.clone();
+        let serials = take_serial_devices(slot);
+        let mut devices: Vec<BoundDevice> = logic_devices(&slot.devices)
+            .into_iter()
+            .cloned()
+            .collect();
         devices.push(BoundDevice {
             id: device_id.into(),
             name: profile.name.clone(),
@@ -535,10 +613,11 @@ impl Engine {
             super_speed,
         });
         install_usb_catalog(slot, &devices)?;
+        restore_serial_devices(slot, serials);
         Ok(slot.status(true))
     }
 
-    /// Removes a device from a stopped demo session while keeping at least one source.
+    /// Removes a device from a stopped session. Selection may become empty.
     pub async fn detach_device(
         &self,
         id: Option<&str>,
@@ -550,38 +629,31 @@ impl Engine {
         if slot.session.phase.is_active() {
             return Err(logicview_capture::CaptureError::Busy.into());
         }
-        if slot.devices.len() <= 1 {
-            return Err(EngineError::Device(
-                "a session keeps at least one device".into(),
-            ));
-        }
-        if slot.devices.iter().any(|device| device.kind == "usb") {
-            let devices: Vec<BoundDevice> = slot
-                .devices
-                .iter()
-                .filter(|device| device.id != device_id)
-                .cloned()
-                .collect();
-            if devices.len() == slot.devices.len() {
-                return Err(EngineError::UnknownDevice(format!(
-                    "device {device_id} is not in this session"
-                )));
-            }
-            install_usb_catalog(slot, &devices)?;
-            return Ok(slot.status(true));
-        }
-        let ids: Vec<String> = slot
-            .devices
-            .iter()
-            .filter(|device| device.id != device_id)
-            .map(|device| device.id.clone())
-            .collect();
-        if ids.len() == slot.devices.len() {
+        if !slot.devices.iter().any(|device| device.id == device_id) {
             return Err(EngineError::UnknownDevice(format!(
                 "device {device_id} is not in this session"
             )));
         }
-        install_demo_ids(slot, &ids)?;
+        if serial_port_from_device_id(device_id).is_some() {
+            slot.devices.retain(|device| device.id != device_id);
+            sync_serial_ports_from_devices(slot);
+            return Ok(slot.status(true));
+        }
+        let serials = take_serial_devices(slot);
+        let remaining: Vec<BoundDevice> = logic_devices(&slot.devices)
+            .into_iter()
+            .filter(|device| device.id != device_id)
+            .cloned()
+            .collect();
+        if remaining.iter().any(|device| device.kind == "usb") {
+            install_usb_catalog(slot, &remaining)?;
+        } else if remaining.is_empty() {
+            install_empty_logic(slot);
+        } else {
+            let ids: Vec<String> = remaining.iter().map(|device| device.id.clone()).collect();
+            install_demo_ids(slot, &ids)?;
+        }
+        restore_serial_devices(slot, serials);
         Ok(slot.status(true))
     }
 
@@ -596,7 +668,13 @@ impl Engine {
         if slot.session.phase.is_active() {
             return Err(logicview_capture::CaptureError::Busy.into());
         }
-        install_demo_ids(slot, ids)?;
+        let serials = take_serial_devices(slot);
+        if ids.is_empty() {
+            install_empty_logic(slot);
+        } else {
+            install_demo_ids(slot, ids)?;
+        }
+        restore_serial_devices(slot, serials);
         Ok(())
     }
 
@@ -752,13 +830,24 @@ impl Engine {
             let state = self.shared.state.lock().await;
             self.resolve(&state, id)?
         };
-        let usb = {
+        let (usb, logic_empty, serial_only) = {
             let state = self.shared.state.lock().await;
             let slot = state.slot(&id)?;
-            session_uses_usb(&slot.devices)?
+            let logic = logic_devices(&slot.devices);
+            let serial_only = logic.is_empty() && slot.devices.iter().any(|d| d.kind == "serial");
+            let logic_empty = logic.is_empty();
+            (session_uses_usb(&slot.devices)?, logic_empty, serial_only)
         };
+        if logic_empty && !serial_only {
+            return Err(EngineError::Device(
+                "select a capture device or serial sniffer before starting".into(),
+            ));
+        }
         if usb {
             return self.start_usb(Some(&id), mode).await;
+        }
+        if serial_only {
+            return self.start_serial_monitor(Some(&id), mode).await;
         }
         let (source, realtime, rate, generation, stop, wait_serial) = {
             let mut state = self.shared.state.lock().await;
@@ -813,6 +902,109 @@ impl Engine {
                 }
             }
             run::drive(shared, task_id, source, generation, stop, realtime, rate).await;
+        });
+        self.status(Some(&id)).await
+    }
+
+    /// Arms host-serial monitoring without a logic pod (sniffer-only session).
+    async fn start_serial_monitor(
+        &self,
+        id: Option<&str>,
+        mode: StartMode,
+    ) -> Result<Status, EngineError> {
+        let id = {
+            let state = self.shared.state.lock().await;
+            self.resolve(&state, id)?
+        };
+        let (generation, stop, wait_serial, duration_ms) = {
+            let mut state = self.shared.state.lock().await;
+            let slot = state.slot_mut(&id)?;
+            if !slot.devices.iter().any(|device| device.kind == "serial") {
+                return Err(EngineError::Device(
+                    "select a serial sniffer before starting".into(),
+                ));
+            }
+            let config = slot.session.config.clone();
+            let duration_ms = config.duration_ms.max(1);
+            slot.session.begin_combined(config, 0)?;
+            slot.annotations.clear();
+            serial_cmd::arm_serial_for_capture(slot, None);
+            slot.serial.trigger_match_host_ns = None;
+            let wait_serial = mode == StartMode::Normal
+                && slot.serial.trigger.enabled
+                && !slot.serial.trigger.pattern.trim().is_empty();
+            slot.session.phase = if wait_serial {
+                Phase::WaitingTrigger
+            } else {
+                Phase::Running
+            };
+            let generation = slot.session.generation();
+            let stop = Arc::new(AtomicBool::new(false));
+            state.running.insert(
+                id.clone(),
+                RunHandle {
+                    generation,
+                    stop: Arc::clone(&stop),
+                },
+            );
+            (generation, stop, wait_serial, duration_ms)
+        };
+        let shared = Arc::clone(&self.shared);
+        let task_id = id.clone();
+        tokio::spawn(async move {
+            if wait_serial
+                && !serial_cmd::wait_for_serial_trigger(
+                    Arc::clone(&shared),
+                    &task_id,
+                    generation,
+                    Arc::clone(&stop),
+                )
+                .await
+            {
+                return;
+            }
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_millis(if mode == StartMode::Instant {
+                    0
+                } else {
+                    duration_ms
+                });
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                {
+                    let mut state = shared.lock().await;
+                    let Some(slot) = state.slots.iter_mut().find(|slot| slot.id == task_id) else {
+                        return;
+                    };
+                    if slot.session.generation() != generation {
+                        return;
+                    }
+                    slot.serial.ingest_polled();
+                }
+                if mode == StartMode::Instant || tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let mut state = shared.lock().await;
+            let done = state.slots.iter_mut().find_map(|slot| {
+                if slot.id == task_id && slot.session.generation() == generation {
+                    slot.session.finish();
+                    Some((
+                        slot.session.phase.as_str().to_string(),
+                        slot.session.store.len(),
+                    ))
+                } else {
+                    None
+                }
+            });
+            if let Some((phase, sample_count)) = done {
+                state.running.remove(&task_id);
+                shared.emit(EngineEvent::Phase {
+                    session: task_id.clone(),
+                    phase,
+                    sample_count,
+                });
+            }
         });
         self.status(Some(&id)).await
     }
@@ -1893,13 +2085,13 @@ fn refuse_usb_attach(slot: &Slot, pid: u16) -> Result<(), EngineError> {
     if slot.session.phase.is_active() {
         return Err(logicview_capture::CaptureError::Busy.into());
     }
-    if slot.devices.iter().any(|device| device.kind != "usb") {
+    let logic = logic_devices(&slot.devices);
+    if logic.iter().any(|device| device.kind != "usb") {
         return Err(EngineError::Device(
             "this session needs one USB pod before another can be attached".into(),
         ));
     }
-    if slot
-        .devices
+    if logic
         .iter()
         .any(|device| usb_product_id(&device.id) == Some(pid))
     {
@@ -1907,12 +2099,7 @@ fn refuse_usb_attach(slot: &Slot, pid: u16) -> Result<(), EngineError> {
             "two pods with the same product id cannot share one capture".into(),
         ));
     }
-    let usb = slot
-        .devices
-        .iter()
-        .filter(|device| device.kind == "usb")
-        .count();
-    if usb != 1 {
+    if logic.len() != 1 {
         return Err(EngineError::Device(
             "a capture stacks at most two USB pods".into(),
         ));
@@ -2193,16 +2380,19 @@ fn usb_product_id(id: &str) -> Option<u16> {
 }
 
 /// Selects the capture backend and rejects source combinations that cannot currently be armed.
+/// Serial sniffers are ignored here — they ride along with the logic capture.
 fn session_uses_usb(devices: &[BoundDevice]) -> Result<bool, EngineError> {
-    let usb = devices.iter().filter(|device| device.kind == "usb").count();
-    let demo = devices
-        .iter()
-        .filter(|device| device.kind == "demo")
-        .count();
-    if usb == 0 && demo == devices.len() && !devices.is_empty() {
+    let logic = logic_devices(devices);
+    if logic.is_empty() {
+        // Serial-only (or empty) sessions use the demo path's serial-monitor arm.
         return Ok(false);
     }
-    if (usb == 1 || usb == 2) && usb == devices.len() {
+    let usb = logic.iter().filter(|device| device.kind == "usb").count();
+    let demo = logic.iter().filter(|device| device.kind == "demo").count();
+    if usb == 0 && demo == logic.len() {
+        return Ok(false);
+    }
+    if (usb == 1 || usb == 2) && usb == logic.len() {
         return Ok(true);
     }
     if usb > 2 {
@@ -2213,6 +2403,83 @@ fn session_uses_usb(devices: &[BoundDevice]) -> Result<bool, EngineError> {
     Err(EngineError::Device(
         "this session cannot be armed from its current devices".into(),
     ))
+}
+
+fn serial_device_id(port: &str) -> String {
+    format!("serial:{port}")
+}
+
+fn serial_port_from_device_id(id: &str) -> Option<&str> {
+    id.strip_prefix("serial:")
+}
+
+fn serial_device_info(port: &str, name: &str) -> DeviceInfo {
+    DeviceInfo {
+        id: serial_device_id(port),
+        name: format!("Sniff {name}"),
+        kind: "serial".into(),
+        connected: true,
+        super_speed: false,
+    }
+}
+
+fn logic_devices(devices: &[BoundDevice]) -> Vec<&BoundDevice> {
+    devices
+        .iter()
+        .filter(|device| device.kind != "serial")
+        .collect()
+}
+
+fn take_serial_devices(slot: &mut Slot) -> Vec<BoundDevice> {
+    let serials: Vec<BoundDevice> = slot
+        .devices
+        .iter()
+        .filter(|device| device.kind == "serial")
+        .cloned()
+        .collect();
+    slot.devices.retain(|device| device.kind != "serial");
+    serials
+}
+
+fn restore_serial_devices(slot: &mut Slot, serials: Vec<BoundDevice>) {
+    for device in serials {
+        if !slot.devices.iter().any(|known| known.id == device.id) {
+            slot.devices.push(device);
+        }
+    }
+    sync_serial_ports_from_devices(slot);
+}
+
+fn sync_serial_ports_from_devices(slot: &mut Slot) {
+    slot.serial.selected_ports = slot
+        .devices
+        .iter()
+        .filter_map(|device| serial_port_from_device_id(&device.id).map(str::to_string))
+        .collect();
+    if slot
+        .serial
+        .selected_ports
+        .iter()
+        .any(|port| port == "demo-serial")
+    {
+        slot.serial.use_injector = true;
+        slot.serial.mode = logicview_serial::MonitorMode::Injector;
+    }
+}
+
+fn install_empty_logic(slot: &mut Slot) {
+    slot.devices.retain(|device| device.kind == "serial");
+    slot.channel_names.clear();
+    slot.channel_colors.clear();
+    slot.origins.clear();
+    slot.catalog_names.clear();
+    slot.catalog_colors.clear();
+    slot.catalog_origins.clear();
+    slot.session.config.channel_enable = 0;
+    slot.decoders.clear();
+    slot.annotations.clear();
+    slot.session.store = LogicStore::new(0);
+    sync_serial_ports_from_devices(slot);
 }
 
 /// Rebuilds a session's demo device and channel catalog, clearing source-dependent data.
@@ -2330,7 +2597,7 @@ fn apply_sampled_channels(slot: &mut Slot, mask: u64) -> Result<(), EngineError>
 /// Collects synthetic channel generators in the order of the session's bound devices.
 fn demo_waves(devices: &[BoundDevice]) -> Result<Vec<fn(u64) -> bool>, EngineError> {
     let mut waves = Vec::new();
-    for device in devices {
+    for device in logic_devices(devices) {
         let pod = demo_pod(&device.id)
             .ok_or_else(|| EngineError::Device(format!("{} is not a demo source", device.id)))?;
         for channel in pod.channels {

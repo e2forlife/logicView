@@ -1362,3 +1362,35 @@ async fn serial_value_trigger_waits_then_captures() {
     let lanes = engine.serial_lane_rows(None).await.unwrap();
     assert!(lanes.iter().any(|row| row.text.contains("TRAP")));
 }
+
+#[tokio::test]
+async fn serial_sniffer_is_a_selectable_device_and_may_be_cleared() {
+    let engine = Engine::new();
+    let listed = engine.list_devices().await;
+    assert!(
+        listed.iter().any(|device| device.id == "serial:demo-serial"),
+        "serial sniffers appear in the device list"
+    );
+
+    let status = engine
+        .attach_device(None, "serial:demo-serial")
+        .await
+        .unwrap();
+    assert!(status.devices.iter().any(|device| device.kind == "serial"));
+    assert!(status.devices.iter().any(|device| device.kind == "demo"));
+
+    let serial = engine.serial_status(None).await.unwrap();
+    assert_eq!(serial.selected_ports, vec!["demo-serial".to_string()]);
+
+    // Detach the demo — serial-only session is allowed.
+    let only_serial = engine.detach_device(None, "demo").await.unwrap();
+    assert!(only_serial.devices.iter().all(|device| device.kind == "serial"));
+    assert_eq!(only_serial.devices.len(), 1);
+
+    // Empty selection is allowed.
+    let empty = engine
+        .detach_device(None, "serial:demo-serial")
+        .await
+        .unwrap();
+    assert!(empty.devices.is_empty());
+}

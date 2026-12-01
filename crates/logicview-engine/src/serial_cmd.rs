@@ -278,26 +278,40 @@ impl Engine {
     }
 
     /// Selects ports and monitor mode for the next armed capture.
+    ///
+    /// Selected ports are mirrored as `kind = "serial"` session devices so the
+    /// sniffer participates in device selection and waveform lanes.
     pub async fn configure_serial(
         &self,
         id: Option<&str>,
         ports: Vec<String>,
         mode: MonitorMode,
     ) -> Result<SerialStatus, EngineError> {
+        let known = self.list_serial_ports().await;
         let mut state = self.shared.state.lock().await;
         let id = self.resolve(&state, id)?;
         let slot = state.slot_mut(&id)?;
         if slot.session.phase.is_active() {
             return Err(logicview_capture::CaptureError::Busy.into());
         }
-        slot.serial.selected_ports = ports;
         slot.serial.mode = mode;
         slot.serial.use_injector = mode == MonitorMode::Injector
-            || slot
-                .serial
-                .selected_ports
+            || ports.iter().any(|port| port == "demo-serial");
+        slot.devices.retain(|device| device.kind != "serial");
+        for port in &ports {
+            let name = known
                 .iter()
-                .any(|port| port == "demo-serial");
+                .find(|item| item.id == *port)
+                .map(|item| item.name.clone())
+                .unwrap_or_else(|| port.clone());
+            slot.devices.push(super::BoundDevice {
+                id: format!("serial:{port}"),
+                name: format!("Sniff {name}"),
+                kind: "serial".into(),
+                super_speed: false,
+            });
+        }
+        super::sync_serial_ports_from_devices(slot);
         Ok(serial_status_of(slot))
     }
 

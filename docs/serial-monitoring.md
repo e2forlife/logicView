@@ -34,10 +34,11 @@ drawn on the waveform.
 
 ## Selecting sniff ports and devices
 
-Use **Sniff serial port** in the Device sidebar or the device selection dropdown
-to choose one or more host serial ports for the session. Detected logic pods and
-demos are multi-selectable in the same dropdown: connected devices stay checked,
-and sniff targets appear under their own heading.
+Serial sniffers are a **device type** in the device selection dropdown (alongside
+pods and demos). Available ports are listed under **Sniff serial port**; green
+checks mark the current selection, and selection may be empty. Checking a port
+adds that sniffer as a session device and places its **TX host / RX host** lanes
+on the waveform immediately.
 
 ## Trigger on serial value
 

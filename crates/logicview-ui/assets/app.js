@@ -658,14 +658,18 @@ function displayRows() {
   return out;
 }
 
+function selectedSerialPorts() {
+  const fromDevices = (state.devices || [])
+    .filter((device) => device.kind === "serial")
+    .map((device) => String(device.id).replace(/^serial:/, ""))
+    .filter(Boolean);
+  if (fromDevices.length) return [...new Set(fromDevices)];
+  return [...(state.serialSelected || [])];
+}
+
 function serialDisplayRows() {
-  const ports = [...new Set((state.serialLanes || []).map((row) => row.port))];
-  if (!ports.length && state.serialSelected && state.serialSelected.size) {
-    return [...state.serialSelected].flatMap((port) => [
-      serialLaneRow(port, "sent"),
-      serialLaneRow(port, "received"),
-    ]);
-  }
+  const lanePorts = [...new Set((state.serialLanes || []).map((row) => row.port))];
+  const ports = lanePorts.length ? lanePorts : selectedSerialPorts();
   return ports.flatMap((port) => [
     serialLaneRow(port, "sent"),
     serialLaneRow(port, "received"),
@@ -785,8 +789,15 @@ function applyStatus(status, fromLive) {
   }
   if (status.devices) {
     state.devices = status.devices;
-    settings.deviceName = status.devices.map((device) => device.name).join(" + ") || settings.deviceName;
+    settings.deviceName = status.devices.map((device) => device.name).join(" + ") || settings.deviceName || "No device";
+    state.serialSelected = new Set(
+      status.devices
+        .filter((device) => device.kind === "serial")
+        .map((device) => String(device.id).replace(/^serial:/, ""))
+        .filter(Boolean)
+    );
     syncDeviceSelect();
+    state.gutterSig = "";
   }
   if ("trigger_sample" in status) state.triggerSample = status.trigger_sample;
   const grew = status.sample_count !== state.total;
@@ -3510,8 +3521,9 @@ function paintConnected() {
 
 function devicePanel() {
   const devices = state.devices || [];
-  const title = devices.map((device) => device.name).join(" + ") || settings.deviceName || "Demo";
+  const title = devices.map((device) => device.name).join(" + ") || "No device";
   const hardware = devices.some((device) => device.kind === "usb");
+  const sniffOnly = devices.length > 0 && devices.every((device) => device.kind === "serial");
   const logic = state.channels.map((channel) => channel.name).join(", ") || "—";
   const analog = state.analog.length
     ? state.analog.map((channel) => channel.name).join(", ")
@@ -3519,32 +3531,23 @@ function devicePanel() {
   const analogRow = state.analog.length
     ? `<div class="acq-row"><span>Analog channels</span><span class="value">${state.analog.length} · ${analog}</span></div>`
     : "";
-  const selectedIds = new Set(devices.map((device) => device.id));
-  const deviceChoices = (state.deviceList || []).map((device) => {
-    const on = selectedIds.has(device.id);
-    return `<label class="check device-pick"><input type="checkbox" data-device-toggle="${escapeHtml(device.id)}"${on ? " checked" : ""}> ${escapeHtml(device.name)}${device.kind === "usb" ? " (detected)" : ""}</label>`;
-  }).join("") || `<p class="hint">No devices listed yet.</p>`;
-  const sniffPorts = (state.serialPorts || []).map((port) => {
-    const on = state.serialSelected.has(port.id);
-    return `<label class="check"><input type="checkbox" data-sniff-port="${escapeHtml(port.id)}"${on ? " checked" : ""}> ${escapeHtml(port.name || port.id)}</label>`;
-  }).join("") || `<p class="hint">No serial ports available. The injector demo port appears when listed.</p>`;
+  const hint = !devices.length
+    ? "No device selected — use the device menu to add pods, demos, or serial sniffers."
+    : sniffOnly
+      ? "Serial sniffer"
+      : hardware
+        ? "DreamSourceLab"
+        : "Software demo";
   return `<h2>Device Settings</h2>
     <button type="button" class="device-card" id="device-card">
       ${podIconHtml(devices)}
       <div>
         <strong>${title}</strong>
         ${connectedMarkup()}
-        <p class="hint">${hardware ? "DreamSourceLab" : "Software demo"}</p>
+        <p class="hint">${hint}</p>
       </div>
     </button>
     <p id="plugged-in" class="hint">Looking for a DreamSourceLab pod.</p>
-    <h3>Devices</h3>
-    <p class="hint">Select one or more detected pods, demos, or sniff targets. Connected devices stay checked.</p>
-    <div id="device-multi-list">${deviceChoices}</div>
-    <h3>Sniff serial port</h3>
-    <p class="hint">Host COM/USB-serial traffic another program owns (not the UART pin decoder).</p>
-    <div id="sniff-port-list">${sniffPorts}</div>
-    <button class="block" id="sniff-apply" type="button">Apply sniff ports</button>
 
     <h3>Acquisition</h3>
     <label class="acq-row">Sample rate
@@ -3823,15 +3826,7 @@ function channelChecks(probes) {
 function bindPanel(name) {
   if (name === "device") {
     loadDeviceChoices();
-    refreshSerial().then(() => {
-      // Re-render once ports arrive so the sniff list is populated.
-      if (state.tab === "device") {
-        const host = document.getElementById("sniff-port-list");
-        if (host && !(state.serialPorts || []).length) return;
-      }
-    });
-    bindDeviceMultiList();
-    bindSniffPortList();
+    refreshSerial();
     bindSelect("set-rate", "rate", true);
     const rate = document.getElementById("set-rate");
     if (rate) rate.addEventListener("change", () => refillDurationField());
@@ -4045,7 +4040,12 @@ function bindSerialPanel() {
         ports: selected,
         mode: state.serialMode,
       });
+      const status = await api({ cmd: "status", session: state.active });
+      applyStatus(status, false);
       await refreshSerial();
+      state.gutterSig = "";
+      renderChrome();
+      drawWave();
       if (state.tab === "measure") selectTab("measure");
     });
   }
@@ -4094,8 +4094,9 @@ function bindSerialPanel() {
         host_time_ns: 1_500_000,
         bytes: Array.from(encoder.encode("ACK\\n".replace("\\n", "\n"))),
       });
-      state.serialSelected = new Set(["demo-serial"]);
       state.serialMode = "injector";
+      const status = await api({ cmd: "status", session: state.active });
+      applyStatus(status, false);
       await refreshSerial();
       state.gutterSig = "";
       renderChrome();
@@ -4164,41 +4165,6 @@ async function refreshSerial() {
     state.serialLanes = await api({ cmd: "serial_lane_rows", session: state.active });
   } catch (_) {
     state.serialLanes = state.serialLanes || [];
-  }
-}
-
-function bindDeviceMultiList() {
-  for (const box of document.querySelectorAll("[data-device-toggle]")) {
-    box.addEventListener("change", async () => {
-      const id = box.getAttribute("data-device-toggle");
-      if (!id) return;
-      // Keep checkbox in sync with the toggle result.
-      const before = deviceIsSelected(id);
-      await toggleDeviceSelection(id);
-      box.checked = deviceIsSelected(id);
-      if (before === deviceIsSelected(id) && before !== box.checked) box.checked = before;
-    });
-  }
-}
-
-function bindSniffPortList() {
-  const apply = document.getElementById("sniff-apply");
-  if (apply) {
-    apply.addEventListener("click", async () => {
-      const selected = [...document.querySelectorAll("[data-sniff-port]:checked")]
-        .map((box) => box.getAttribute("data-sniff-port"))
-        .filter(Boolean);
-      state.serialSelected = new Set(selected);
-      await applySniffPorts();
-    });
-  }
-  for (const box of document.querySelectorAll("[data-sniff-port]")) {
-    box.addEventListener("change", () => {
-      const id = box.getAttribute("data-sniff-port");
-      if (!id) return;
-      if (box.checked) state.serialSelected.add(id);
-      else state.serialSelected.delete(id);
-    });
   }
 }
 
@@ -4589,19 +4555,18 @@ function bindCheck(id, key) {
 }
 
 function deviceLabel(id) {
+  if (!id) return "No device";
   if (id === "demo+demo:spi") return "Demo + Demo SPI";
   const found = state.deviceList.find((device) => device.id === id);
   if (found) return found.name;
-  return (state.devices || []).map((device) => device.name).join(" + ") || settings.deviceName || "Demo";
+  const names = (state.devices || []).map((device) => device.name).join(" + ");
+  return names || settings.deviceName || "No device";
 }
 
 function syncDeviceSelect() {
   const name = document.getElementById("device-name");
   const key = (state.devices || []).map((device) => device.id).join("+");
-  let label = deviceLabel(key);
-  const sniff = [...(state.serialSelected || [])];
-  if (sniff.length) label += ` · sniff ${sniff.join(", ")}`;
-  if (name) name.textContent = label;
+  if (name) name.textContent = deviceLabel(key);
   paintPodIcons();
   paintConnected();
 }
@@ -4614,9 +4579,7 @@ function deviceMenuButton(id, label, options = {}) {
   const button = document.createElement("button");
   button.type = "button";
   button.dataset.device = id;
-  const selected = options.sniff
-    ? state.serialSelected.has(id)
-    : (options.combo ? false : deviceIsSelected(id));
+  const selected = options.combo ? false : deviceIsSelected(id);
   if (selected) button.setAttribute("aria-checked", "true");
   button.className = selected ? "device-choice selected" : "device-choice";
   const mark = document.createElement("span");
@@ -4627,11 +4590,6 @@ function deviceMenuButton(id, label, options = {}) {
   button.append(mark, text);
   button.addEventListener("click", async (ev) => {
     ev.stopPropagation();
-    if (options.sniff) {
-      await toggleSniffPort(id);
-      renderDeviceMenu();
-      return;
-    }
     if (options.combo) {
       closeDeviceMenu();
       await applyDeviceChoice(id);
@@ -4647,8 +4605,9 @@ function renderDeviceMenu() {
   const menu = document.getElementById("device-menu");
   if (!menu) return;
   menu.replaceChildren();
-  const pods = state.deviceList.filter((device) => device.kind !== "demo");
+  const pods = state.deviceList.filter((device) => device.kind === "usb");
   const demos = state.deviceList.filter((device) => device.kind === "demo");
+  const serials = state.deviceList.filter((device) => device.kind === "serial");
   const heading = (title) => {
     const el = document.createElement("div");
     el.className = "device-menu-heading";
@@ -4682,16 +4641,13 @@ function renderDeviceMenu() {
     menu.append(row);
   }
   menu.append(heading("Sniff serial port"));
-  const ports = state.serialPorts || [];
-  if (!ports.length) {
+  if (!serials.length) {
     const empty = document.createElement("div");
     empty.className = "device-menu-empty";
     empty.textContent = "No serial ports";
     menu.append(empty);
   } else {
-    for (const port of ports) {
-      menu.append(deviceMenuButton(port.id, port.name || port.id, { sniff: true }));
-    }
+    for (const port of serials) menu.append(deviceMenuButton(port.id, port.name));
   }
 }
 
@@ -4700,17 +4656,15 @@ async function toggleDeviceSelection(id) {
   const selected = state.devices || [];
   const already = selected.some((device) => device.id === id);
   if (already) {
-    if (selected.length <= 1) {
-      statusEl.textContent = "Keep at least one capture device selected.";
-      return;
-    }
     deviceChoiceInFlight = true;
     try {
       const status = await api({ cmd: "detach_device", id, session: state.active });
       state.gutterSig = "";
       applyStatus(status, false);
+      await refreshSerial();
       await loadDeviceChoices();
       if (state.tab === "device") selectTab("device");
+      drawWave();
     } catch (err) {
       statusEl.textContent = err.message;
     } finally {
@@ -4718,18 +4672,47 @@ async function toggleDeviceSelection(id) {
     }
     return;
   }
-  if (!selected.length) {
-    await applyDeviceChoice(id);
+  const logicSelected = selected.filter((device) => device.kind !== "serial");
+  if (!logicSelected.length || id.startsWith("serial:")) {
+    deviceChoiceInFlight = true;
+    try {
+      if (!logicSelected.length && !id.startsWith("serial:") && !selected.length) {
+        await useDevice(id);
+      } else if (!logicSelected.length && !id.startsWith("serial:")) {
+        await useDevice(id);
+      } else {
+        if (id.startsWith("usb:")) {
+          const profiles = await api({ cmd: "list_profiles" });
+          const profile = profiles.find((item) => item.id === id);
+          if (!profile || !profile.hardware_tested) {
+            window.alert(`${profile?.name || id}: support has not been tested in hardware.`);
+            return;
+          }
+        }
+        const status = await api({ cmd: "attach_device", id, session: state.active });
+        state.gutterSig = "";
+        applyStatus(status, false);
+      }
+      await refreshSerial();
+      await loadDeviceChoices();
+      if (state.tab === "device") selectTab("device");
+      drawWave();
+    } catch (err) {
+      statusEl.textContent = err.message;
+      if (id.startsWith("usb:")) window.alert(err.message || "Could not attach the USB device.");
+    } finally {
+      deviceChoiceInFlight = false;
+    }
     return;
   }
   const incomingUsb = id.startsWith("usb:");
-  const selectedUsb = selected.some((device) => device.kind === "usb");
-  const selectedDemo = selected.every((device) => device.kind === "demo");
+  const selectedUsb = logicSelected.some((device) => device.kind === "usb");
+  const selectedDemo = logicSelected.every((device) => device.kind === "demo");
   if (incomingUsb && selectedDemo) {
     await applyDeviceChoice(id);
     return;
   }
-  if (!incomingUsb && selectedUsb) {
+  if (!incomingUsb && !id.startsWith("serial:") && selectedUsb) {
     await applyDeviceChoice(id);
     return;
   }
@@ -4746,40 +4729,16 @@ async function toggleDeviceSelection(id) {
     const status = await api({ cmd: "attach_device", id, session: state.active });
     state.gutterSig = "";
     applyStatus(status, false);
+    await refreshSerial();
     await loadDeviceChoices();
     if (state.tab === "device") selectTab("device");
+    drawWave();
   } catch (err) {
     statusEl.textContent = err.message;
     if (id.startsWith("usb:")) window.alert(err.message || "Could not attach the USB device.");
   } finally {
     deviceChoiceInFlight = false;
   }
-}
-
-async function toggleSniffPort(id) {
-  if (state.serialSelected.has(id)) state.serialSelected.delete(id);
-  else state.serialSelected.add(id);
-  await applySniffPorts();
-}
-
-async function applySniffPorts() {
-  const ports = [...state.serialSelected];
-  const mode = ports.includes("demo-serial") ? "injector" : (state.serialMode || "injector");
-  state.serialMode = mode;
-  await api({
-    cmd: "configure_serial",
-    session: state.active,
-    ports,
-    mode,
-  });
-  await refreshSerial();
-  syncDeviceSelect();
-  if (state.tab === "device" || state.tab === "measure" || state.tab === "triggers") {
-    selectTab(state.tab);
-  }
-  state.gutterSig = "";
-  renderChrome();
-  drawWave();
 }
 
 function closeDeviceMenu() {
