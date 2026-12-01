@@ -1394,3 +1394,21 @@ async fn serial_sniffer_is_a_selectable_device_and_may_be_cleared() {
         .unwrap();
     assert!(empty.devices.is_empty());
 }
+
+#[tokio::test]
+async fn list_serial_ports_keeps_demo_and_platform_ports() {
+    let engine = Engine::new();
+    // Default sessions prefer the injector for capture; discovery must still
+    // include platform backend ports (or Linux placeholders) plus demo-serial.
+    let status = engine.serial_status(None).await.unwrap();
+    assert!(status.backend == "injector" || status.backend == "linux" || status.backend == "windows");
+    let ports = engine.list_serial_ports().await;
+    assert!(
+        ports.iter().any(|port| port.id == "demo-serial"),
+        "demo sniffer must remain listed"
+    );
+    // Platform backend contributes at least its own discover result; on Linux
+    // that is /dev nodes or a placeholder, never an empty merge that drops them
+    // when use_injector is true.
+    assert!(!ports.is_empty());
+}

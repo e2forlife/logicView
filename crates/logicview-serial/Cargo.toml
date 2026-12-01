@@ -11,5 +11,9 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
+# Windows COM discovery via SetupAPI (serialport); listing does not open ports.
+[target.'cfg(windows)'.dependencies]
+serialport = { version = "4.7", default-features = false }
+
 [lints]
 workspace = true

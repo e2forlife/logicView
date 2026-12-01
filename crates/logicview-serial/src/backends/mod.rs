@@ -6,7 +6,7 @@ mod windows;
 
 pub use injector::InjectorBackend;
 pub use linux::LinuxBackend;
-pub use windows::WindowsBackend;
+pub use windows::{com_sort_key, describe_com_port, WindowsBackend};
 
 use crate::{BackendCapabilities, SerialError, SerialEvent};
 use serde::{Deserialize, Serialize};

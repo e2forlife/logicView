@@ -61,7 +61,7 @@ COM port.
 
 - **Injector** — fully implemented; used by workspace tests and the Measure panel demo button.
 - **Linux** — port discovery is present; process-observe / usbmon hooks are stubbed. Virtual-port (PTY) mode is explicit and stubbed until wired.
-- **Windows** — defines the filter-driver event stream and connects when a signed driver is present. This build does **not** ship an unsigned/bundled kernel driver and does **not** claim Sysinternals PortMon works on 64-bit Windows. Without a driver, the UI reports that passive sniff is unavailable and still offers virtual-port messaging.
+- **Windows** — enumerates every COM port Windows exposes (SetupAPI via `serialport`: CDC, FTDI, CP210x, CH340, motherboard UART, etc.) **without opening** the port, so Device Manager ports appear as selectable `serial:COM…` devices even when another app owns them. Passive signed filter driver is still required for passive byte capture; without it the UI lists the port, places TX/RX lanes, and reports that sniff is unavailable. This build does **not** ship an unsigned/bundled kernel driver and does **not** claim Sysinternals PortMon works on 64-bit Windows.
 
 ## Persistence and export
 

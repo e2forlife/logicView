@@ -23,8 +23,8 @@ mod measure;
 mod time;
 
 pub use backends::{
-    active_backend, InjectorBackend, LinuxBackend, MonitorMode, SerialBackend, SerialPortInfo,
-    WindowsBackend, BACKEND_NAME,
+    active_backend, com_sort_key, describe_com_port, InjectorBackend, LinuxBackend, MonitorMode,
+    SerialBackend, SerialPortInfo, WindowsBackend, BACKEND_NAME,
 };
 pub use burst::{
     assign_samples, group_bursts, search_lines, SerialBurst, DEFAULT_IDLE_GAP_NS,

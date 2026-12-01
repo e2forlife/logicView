@@ -251,15 +251,19 @@ pub(crate) fn host_now_ns() -> u64 {
 }
 
 impl Engine {
-    /// Lists serial ports from the active backend (plus the injector demo port).
+    /// Lists host serial ports from the platform backend plus the injector demo.
+    ///
+    /// Platform discovery always runs even when the session prefers the injector
+    /// for capture — otherwise Windows COM ports never appear beside demo-serial.
     pub async fn list_serial_ports(&self) -> Vec<SerialPortInfo> {
         let state = self.shared.state.lock().await;
         let slot = &state.slots[state.active];
-        let mut ports = if slot.serial.use_injector {
-            slot.serial.injector.list_ports()
-        } else {
-            slot.serial.backend.list_ports()
-        };
+        let mut ports = slot.serial.backend.list_ports();
+        for port in slot.serial.injector.list_ports() {
+            if !ports.iter().any(|known| known.id == port.id) {
+                ports.push(port);
+            }
+        }
         // Always expose the injector demo port so UI/tests need no hardware.
         for port in InjectorBackend::new().list_ports() {
             if !ports.iter().any(|known| known.id == port.id) {
