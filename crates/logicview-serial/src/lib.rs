@@ -32,7 +32,10 @@ pub use burst::{
 pub use measure::{
     command_to_edge, command_to_reply, next_reply, CommandEdgeDelay, CommandReplyDelay,
 };
+pub use pattern::{event_matches_pattern, pattern_bytes, pattern_matches};
 pub use time::{host_time_to_sample, sample_in_record};
+
+mod pattern;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

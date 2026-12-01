@@ -56,7 +56,7 @@ pub use logicview_capture::{
 pub use logicview_serial::{
     MonitorMode, SerialDirection, SerialEvent, SerialPayload, SerialPortInfo,
 };
-pub use serial_cmd::{SerialCommandMeasure, SerialLaneRow, SerialStatus};
+pub use serial_cmd::{SerialCommandMeasure, SerialLaneRow, SerialStatus, SerialTrigger};
 
 const MAX_SESSIONS: usize = 8;
 
@@ -760,9 +760,9 @@ impl Engine {
         if usb {
             return self.start_usb(Some(&id), mode).await;
         }
-        let (source, realtime, rate, generation, stop) = {
+        let (source, realtime, rate, generation, stop, wait_serial) = {
             let mut state = self.shared.state.lock().await;
-            let (source, generation, realtime, rate) = {
+            let (source, generation, realtime, rate, wait_serial) = {
                 let slot = state.slot_mut(&id)?;
                 let config = slot.session.config.clone();
                 let mask = config.channel_enable;
@@ -774,10 +774,17 @@ impl Engine {
                 slot.session.config.channel_enable = mask;
                 slot.annotations.clear();
                 serial_cmd::arm_serial_for_capture(slot, None);
+                slot.serial.trigger_match_host_ns = None;
+                let wait_serial = mode == StartMode::Normal
+                    && slot.serial.trigger.enabled
+                    && !slot.serial.trigger.pattern.trim().is_empty();
+                if wait_serial {
+                    slot.session.phase = Phase::WaitingTrigger;
+                }
                 let generation = slot.session.generation();
                 let realtime = slot.session.config.realtime;
                 let rate = slot.session.config.sample_rate_hz;
-                (source, generation, realtime, rate)
+                (source, generation, realtime, rate, wait_serial)
             };
             let stop = Arc::new(AtomicBool::new(false));
             state.running.insert(
@@ -787,12 +794,24 @@ impl Engine {
                     stop: Arc::clone(&stop),
                 },
             );
-            (source, realtime, rate, generation, stop)
+            (source, realtime, rate, generation, stop, wait_serial)
         };
-        tracing::info!(session = %id, realtime, rate, "demo capture started");
+        tracing::info!(session = %id, realtime, rate, wait_serial, "demo capture started");
         let shared = Arc::clone(&self.shared);
         let task_id = id.clone();
         tokio::spawn(async move {
+            if wait_serial {
+                if !serial_cmd::wait_for_serial_trigger(
+                    Arc::clone(&shared),
+                    &task_id,
+                    generation,
+                    Arc::clone(&stop),
+                )
+                .await
+                {
+                    return;
+                }
+            }
             run::drive(shared, task_id, source, generation, stop, realtime, rate).await;
         });
         self.status(Some(&id)).await
@@ -983,6 +1002,7 @@ impl Engine {
             continuous,
             header_wait,
             product_id,
+            wait_serial,
         ) = {
             let mut state = self.shared.state.lock().await;
             let slot_ref = state.slot(&id)?;
@@ -1031,6 +1051,13 @@ impl Engine {
             slot.channel_colors = colors;
             slot.annotations.clear();
             serial_cmd::arm_serial_for_capture(slot, None);
+            slot.serial.trigger_match_host_ns = None;
+            let wait_serial = mode == StartMode::Normal
+                && slot.serial.trigger.enabled
+                && !slot.serial.trigger.pattern.trim().is_empty();
+            if wait_serial {
+                slot.session.phase = Phase::WaitingTrigger;
+            }
             let generation = slot.session.generation();
             let stop = Arc::new(AtomicBool::new(false));
             let image = slot.session.arm.clone();
@@ -1059,11 +1086,23 @@ impl Engine {
                 config.run == RunPolicy::Loop,
                 usb_header_wait(&config, mode, samples),
                 Some(pid),
+                wait_serial,
             )
         };
         let shared = Arc::clone(&self.shared);
         let task_id = id.clone();
         tokio::spawn(async move {
+            if wait_serial
+                && !serial_cmd::wait_for_serial_trigger(
+                    Arc::clone(&shared),
+                    &task_id,
+                    generation,
+                    Arc::clone(&stop),
+                )
+                .await
+            {
+                return;
+            }
             usb::drive(
                 shared,
                 task_id,

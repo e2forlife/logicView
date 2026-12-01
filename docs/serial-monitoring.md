@@ -32,6 +32,22 @@ interval. It is set when capture **arms**. Repeat and loop each get their own
 origin. Events outside the retained record stay in the serial log but are not
 drawn on the waveform.
 
+## Selecting sniff ports and devices
+
+Use **Sniff serial port** in the Device sidebar or the device selection dropdown
+to choose one or more host serial ports for the session. Detected logic pods and
+demos are multi-selectable in the same dropdown: connected devices stay checked,
+and sniff targets appear under their own heading.
+
+## Trigger on serial value
+
+In the Triggers panel, enable **Trigger on serial value** and enter a text or
+hex pattern (`CMD`, `A0-10-5A`). Capture arms, waits in `waiting_trigger` until
+a matching sent/received burst arrives, then marks the trigger and continues.
+The match is aligned to the pre-trigger position using the existing
+`capture_origin` rules. The injector demo path can fire the trap without a real
+COM port.
+
 ## Modes
 
 | Mode | Meaning |

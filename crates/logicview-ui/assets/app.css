@@ -1139,6 +1139,36 @@ details.advanced summary {
   font-size: 12px;
 }
 
+.device-menu button.device-choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.device-menu .device-check {
+  width: 1em;
+  flex: 0 0 auto;
+  color: #3dcc8e;
+}
+
+.device-menu button.device-choice[aria-checked="true"],
+.device-menu button.device-choice.selected {
+  background: rgba(61, 204, 142, 0.12);
+}
+
+.device-menu-heading,
+.device-menu-empty {
+  padding: 8px 12px 4px;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted, #8a97a8);
+}
+
+.device-menu-empty { text-transform: none; letter-spacing: 0; }
+
+.side-body .device-pick { display: flex; gap: 8px; align-items: center; }
+
 .device-menu button:hover,
 .device-sub:hover > button { background: #2a3648; }
 

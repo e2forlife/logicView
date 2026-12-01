@@ -1301,3 +1301,64 @@ async fn serial_repeat_arms_get_separate_origins() {
     assert_eq!(first, Some(100));
     assert_eq!(second, Some(500));
 }
+
+#[tokio::test]
+async fn serial_value_trigger_waits_then_captures() {
+    use logicview_serial::{MonitorMode, SerialDirection, SerialPayload};
+    use crate::SerialTrigger;
+
+    let engine = Engine::new();
+    engine
+        .configure(
+            None,
+            SessionConfig {
+                sample_rate_hz: 1_000_000,
+                duration_ms: 2,
+                trigger_percent: 10.0,
+                ..SessionConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .configure_serial(None, vec!["demo-serial".into()], MonitorMode::Injector)
+        .await
+        .unwrap();
+    engine
+        .configure_serial_trigger(
+            None,
+            SerialTrigger {
+                enabled: true,
+                pattern: "TRAP".into(),
+                direction: Some("sent".into()),
+                port: Some("demo-serial".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+    let started = engine.start(None, StartMode::Normal).await.unwrap();
+    assert_eq!(started.phase, "waiting_trigger");
+
+    // Fire the value trap while the capture is armed and waiting.
+    engine
+        .inject_serial_event(
+            None,
+            "demo-serial",
+            SerialDirection::Sent,
+            2_000_000,
+            SerialPayload::bytes(b"xxTRAPyy"),
+        )
+        .await
+        .unwrap();
+
+    let status = engine
+        .wait_until_settled("ses-1", Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(status.phase, "stopped");
+    assert!(status.sample_count > 0);
+    assert!(status.trigger_sample.is_some());
+    let lanes = engine.serial_lane_rows(None).await.unwrap();
+    assert!(lanes.iter().any(|row| row.text.contains("TRAP")));
+}

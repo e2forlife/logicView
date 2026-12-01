@@ -1069,6 +1069,25 @@ async fn dispatch(engine: &Engine, cmd: Command) -> Result<Value, ApiError> {
                     .await?
             ))
         }
+        Command::ConfigureSerialTrigger {
+            session,
+            enabled,
+            pattern,
+            direction,
+            port,
+        } => Ok(json!(
+            engine
+                .configure_serial_trigger(
+                    session.as_deref(),
+                    logicview_engine::SerialTrigger {
+                        enabled,
+                        pattern: pattern.unwrap_or_default(),
+                        direction,
+                        port,
+                    },
+                )
+                .await?
+        )),
         Command::ClearSerial { session } => {
             Ok(json!(engine.clear_serial(session.as_deref()).await?))
         }
@@ -1601,6 +1620,17 @@ enum Command {
         ports: Vec<String>,
         #[serde(default = "default_serial_mode")]
         mode: String,
+    },
+    ConfigureSerialTrigger {
+        session: Option<String>,
+        #[serde(default)]
+        enabled: bool,
+        #[serde(default)]
+        pattern: Option<String>,
+        #[serde(default)]
+        direction: Option<String>,
+        #[serde(default)]
+        port: Option<String>,
     },
     ClearSerial {
         session: Option<String>,

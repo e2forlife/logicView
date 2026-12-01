@@ -6,15 +6,32 @@
 
 use logicview_analysis::find_edge;
 use logicview_serial::{
-    active_backend, assign_samples, command_to_edge, command_to_reply, group_bursts, next_reply,
-    search_lines, BackendCapabilities, InjectorBackend, MonitorMode, SerialBackend, SerialBurst,
-    SerialDirection, SerialError, SerialEvent, SerialPayload, SerialPortInfo, DEFAULT_IDLE_GAP_NS,
+    active_backend, assign_samples, command_to_edge, command_to_reply, event_matches_pattern,
+    group_bursts, next_reply, search_lines, BackendCapabilities, InjectorBackend, MonitorMode,
+    SerialBackend, SerialBurst, SerialDirection, SerialError, SerialEvent, SerialPayload,
+    SerialPortInfo, DEFAULT_IDLE_GAP_NS,
 };
 use logicview_store::SerialLogData;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{AnnotationRow, Engine, EngineError, Slot};
+use super::{AnnotationRow, Engine, EngineError, Shared, Slot};
+use logicview_capture::Phase;
+
+/// Value-pattern trigger over sniffed host serial traffic.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SerialTrigger {
+    pub enabled: bool,
+    /// Text or hex (`A0-10-5A`) pattern to trap in sent/received payloads.
+    pub pattern: String,
+    /// `sent`, `received`, or empty for either.
+    #[serde(default)]
+    pub direction: Option<String>,
+    /// Limit matching to one port when set.
+    #[serde(default)]
+    pub port: Option<String>,
+}
 
 /// Client-facing serial monitor status for the side panel.
 #[derive(Clone, Debug, Serialize)]
@@ -28,6 +45,7 @@ pub struct SerialStatus {
     pub event_count: usize,
     pub baud_note: Option<String>,
     pub message: String,
+    pub trigger: SerialTrigger,
 }
 
 /// Annotation-style lane row for sent/received bursts.
@@ -69,6 +87,8 @@ pub(crate) struct SessionSerial {
     pub injector: InjectorBackend,
     pub backend: Box<dyn SerialBackend>,
     pub use_injector: bool,
+    pub trigger: SerialTrigger,
+    pub trigger_match_host_ns: Option<u64>,
 }
 
 impl SessionSerial {
@@ -83,6 +103,8 @@ impl SessionSerial {
             injector: InjectorBackend::new(),
             backend: active_backend(),
             use_injector: true,
+            trigger: SerialTrigger::default(),
+            trigger_match_host_ns: None,
         }
     }
 
@@ -141,6 +163,37 @@ impl SessionSerial {
             .rev()
             .find(|event| event.direction == SerialDirection::Control)
             .map(|event| event.text())
+    }
+
+    pub fn direction_filter(&self) -> Option<SerialDirection> {
+        self.trigger
+            .direction
+            .as_deref()
+            .and_then(SerialDirection::parse)
+            .filter(|direction| *direction != SerialDirection::Control)
+    }
+
+    /// Returns the matching event when the value trigger pattern is satisfied.
+    pub fn find_trigger_match(&self) -> Option<&SerialEvent> {
+        if !self.trigger.enabled || self.trigger.pattern.trim().is_empty() {
+            return None;
+        }
+        let direction = self.direction_filter();
+        let port = self.trigger.port.as_deref();
+        self.events.iter().find(|event| {
+            event_matches_pattern(event, &self.trigger.pattern, port, direction)
+        })
+    }
+
+    pub fn ingest_polled(&mut self) {
+        let polled = if self.use_injector {
+            self.injector.poll()
+        } else {
+            self.backend.poll()
+        };
+        for event in polled {
+            self.append(event);
+        }
     }
 
     pub fn bursts(&self, sample_rate_hz: u64) -> Vec<SerialBurst> {
@@ -245,6 +298,28 @@ impl Engine {
                 .selected_ports
                 .iter()
                 .any(|port| port == "demo-serial");
+        Ok(serial_status_of(slot))
+    }
+
+    /// Configures a host-serial value trigger (pattern trap on sniffed traffic).
+    pub async fn configure_serial_trigger(
+        &self,
+        id: Option<&str>,
+        trigger: SerialTrigger,
+    ) -> Result<SerialStatus, EngineError> {
+        let mut state = self.shared.state.lock().await;
+        let id = self.resolve(&state, id)?;
+        let slot = state.slot_mut(&id)?;
+        if slot.session.phase.is_active() {
+            return Err(logicview_capture::CaptureError::Busy.into());
+        }
+        if trigger.enabled && trigger.pattern.trim().is_empty() {
+            return Err(EngineError::Device(
+                "serial value trigger needs a non-empty pattern".into(),
+            ));
+        }
+        slot.serial.trigger = trigger;
+        slot.serial.trigger_match_host_ns = None;
         Ok(serial_status_of(slot))
     }
 
@@ -480,7 +555,80 @@ pub(crate) fn serial_status_of(slot: &Slot) -> SerialStatus {
         event_count: slot.serial.events.len(),
         baud_note: slot.serial.baud_note(),
         message,
+        trigger: slot.serial.trigger.clone(),
     }
+}
+
+/// Waits until the session serial value trigger matches, then aligns origin /
+/// trigger_sample. Returns false when the run was stopped or superseded.
+pub(crate) async fn wait_for_serial_trigger(
+    shared: Arc<Shared>,
+    id: &str,
+    generation: u64,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            let mut state = shared.lock().await;
+            if let Some(slot) = state.slots.iter_mut().find(|slot| slot.id == id) {
+                if slot.session.generation() == generation {
+                    slot.session.request_stop();
+                    slot.session.finish();
+                    state.running.remove(id);
+                }
+            }
+            return false;
+        }
+        let matched = {
+            let mut state = shared.lock().await;
+            let Some(index) = state.slots.iter().position(|slot| slot.id == id) else {
+                return false;
+            };
+            if state.slots[index].session.generation() != generation {
+                return false;
+            }
+            state.slots[index].serial.ingest_polled();
+            if let Some(event) = state.slots[index].serial.find_trigger_match().cloned() {
+                apply_serial_trigger_hit(&mut state.slots[index], &event);
+                let phase = state.slots[index].session.phase.as_str().to_string();
+                let sample_count = state.slots[index].session.store.len();
+                shared.emit(super::EngineEvent::Phase {
+                    session: id.to_string(),
+                    phase,
+                    sample_count,
+                });
+                true
+            } else {
+                false
+            }
+        };
+        if matched {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+fn apply_serial_trigger_hit(slot: &mut Slot, event: &SerialEvent) {
+    let rate = slot.session.config.sample_rate_hz.max(1);
+    let total = slot.session.total_samples.max(1);
+    let percent = if slot.session.config.trigger_percent.is_finite() {
+        slot.session.config.trigger_percent.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let trigger_sample = ((total as f64) * percent / 100.0).round() as u64;
+    let trigger_sample = trigger_sample.min(total.saturating_sub(1));
+    // Align capture_origin so the match lands on the pre-trigger marker.
+    let origin = event
+        .host_time_ns
+        .saturating_sub(trigger_sample.saturating_mul(1_000_000_000) / rate);
+    slot.serial.arm_origin(origin);
+    slot.serial.trigger_match_host_ns = Some(event.host_time_ns);
+    slot.session.trigger_sample = Some(trigger_sample);
+    slot.session.config.trigger_enabled = true;
+    slot.session.phase = Phase::Running;
 }
 
 pub(crate) fn arm_serial_for_capture(slot: &mut Slot, origin_ns: Option<u64>) {
