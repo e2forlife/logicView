@@ -1051,6 +1051,126 @@ async fn dispatch(engine: &Engine, cmd: Command) -> Result<Value, ApiError> {
                 .export_annotations(session.as_deref(), &format, query.as_deref())
                 .await?
         )),
+        Command::ListSerialPorts => Ok(json!(engine.list_serial_ports().await)),
+        Command::SerialStatus { session } => {
+            Ok(json!(engine.serial_status(session.as_deref()).await?))
+        }
+        Command::ConfigureSerial {
+            session,
+            ports,
+            mode,
+        } => {
+            let mode = logicview_engine::MonitorMode::parse(&mode).unwrap_or(
+                logicview_engine::MonitorMode::Injector,
+            );
+            Ok(json!(
+                engine
+                    .configure_serial(session.as_deref(), ports, mode)
+                    .await?
+            ))
+        }
+        Command::ConfigureSerialTrigger {
+            session,
+            enabled,
+            pattern,
+            direction,
+            port,
+        } => Ok(json!(
+            engine
+                .configure_serial_trigger(
+                    session.as_deref(),
+                    logicview_engine::SerialTrigger {
+                        enabled,
+                        pattern: pattern.unwrap_or_default(),
+                        direction,
+                        port,
+                    },
+                )
+                .await?
+        )),
+        Command::ClearSerial { session } => {
+            Ok(json!(engine.clear_serial(session.as_deref()).await?))
+        }
+        Command::InjectSerialEvent {
+            session,
+            port,
+            direction,
+            host_time_ns,
+            bytes,
+            control,
+        } => {
+            let direction = logicview_engine::SerialDirection::parse(&direction)
+                .ok_or_else(|| EngineError::Device("unknown serial direction".into()))?;
+            let payload = if let Some(text) = control {
+                logicview_engine::SerialPayload::control(text)
+            } else {
+                logicview_engine::SerialPayload::bytes(bytes.unwrap_or_default())
+            };
+            Ok(json!(
+                engine
+                    .inject_serial_event(
+                        session.as_deref(),
+                        &port,
+                        direction,
+                        host_time_ns.unwrap_or(0),
+                        payload,
+                    )
+                    .await?
+            ))
+        }
+        Command::SetSerialCaptureOrigin {
+            session,
+            origin_ns,
+        } => {
+            engine
+                .set_serial_capture_origin(session.as_deref(), origin_ns)
+                .await?;
+            Ok(json!({"origin_ns": origin_ns}))
+        }
+        Command::ReadSerialEvents {
+            session,
+            port,
+            direction,
+            start,
+            end,
+            offset,
+            limit,
+        } => {
+            let direction = direction
+                .as_deref()
+                .and_then(logicview_engine::SerialDirection::parse);
+            Ok(json!(
+                engine
+                    .read_serial_events(
+                        session.as_deref(),
+                        port.as_deref(),
+                        direction,
+                        start,
+                        end,
+                        offset.unwrap_or(0),
+                        limit.unwrap_or(300),
+                    )
+                    .await?
+            ))
+        }
+        Command::SerialLaneRows { session } => {
+            Ok(json!(engine.serial_lane_rows(session.as_deref()).await?))
+        }
+        Command::MeasureSerialCommand {
+            session,
+            event_id,
+            channel,
+            rising,
+        } => Ok(json!(
+            engine
+                .measure_serial_command(
+                    session.as_deref(),
+                    event_id,
+                    channel.unwrap_or(0),
+                    rising.unwrap_or(true),
+                )
+                .await?
+        )),
         Command::Tile {
             session,
             channel,
@@ -1490,6 +1610,76 @@ enum Command {
         #[serde(default)]
         req: u32,
     },
+    ListSerialPorts,
+    SerialStatus {
+        session: Option<String>,
+    },
+    ConfigureSerial {
+        session: Option<String>,
+        #[serde(default)]
+        ports: Vec<String>,
+        #[serde(default = "default_serial_mode")]
+        mode: String,
+    },
+    ConfigureSerialTrigger {
+        session: Option<String>,
+        #[serde(default)]
+        enabled: bool,
+        #[serde(default)]
+        pattern: Option<String>,
+        #[serde(default)]
+        direction: Option<String>,
+        #[serde(default)]
+        port: Option<String>,
+    },
+    ClearSerial {
+        session: Option<String>,
+    },
+    InjectSerialEvent {
+        session: Option<String>,
+        port: String,
+        direction: String,
+        #[serde(default)]
+        host_time_ns: Option<u64>,
+        #[serde(default)]
+        bytes: Option<Vec<u8>>,
+        #[serde(default)]
+        control: Option<String>,
+    },
+    SetSerialCaptureOrigin {
+        session: Option<String>,
+        origin_ns: u64,
+    },
+    ReadSerialEvents {
+        session: Option<String>,
+        #[serde(default)]
+        port: Option<String>,
+        #[serde(default)]
+        direction: Option<String>,
+        #[serde(default)]
+        start: Option<u64>,
+        #[serde(default)]
+        end: Option<u64>,
+        #[serde(default)]
+        offset: Option<usize>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    SerialLaneRows {
+        session: Option<String>,
+    },
+    MeasureSerialCommand {
+        session: Option<String>,
+        event_id: u64,
+        #[serde(default)]
+        channel: Option<usize>,
+        #[serde(default)]
+        rising: Option<bool>,
+    },
+}
+
+fn default_serial_mode() -> String {
+    "injector".into()
 }
 
 /// Provides the default pre-trigger placement for omitted browser settings.

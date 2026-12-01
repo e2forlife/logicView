@@ -12,6 +12,7 @@ logicview-capture = { path = "../logicview-capture" }
 logicview-decode = { path = "../logicview-decode" }
 logicview-hal = { path = "../logicview-hal" }
 logicview-proto = { path = "../logicview-proto" }
+logicview-serial = { path = "../logicview-serial" }
 logicview-store = { path = "../logicview-store" }
 serde.workspace = true
 serde_json.workspace = true

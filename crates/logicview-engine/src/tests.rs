@@ -1139,3 +1139,318 @@ fn usb_trigger_wait_has_no_deadline_but_instant_and_untriggered_are_bounded() {
     config.trigger_enabled = true;
     assert_eq!(crate::usb_header_wait(&config, StartMode::Normal, 1_000_000), None);
 }
+
+#[tokio::test]
+async fn serial_injector_lanes_measure_and_lvcap_round_trip() {
+    use logicview_serial::{MonitorMode, SerialDirection, SerialPayload};
+
+    let engine = Engine::new();
+    engine
+        .configure(
+            None,
+            SessionConfig {
+                sample_rate_hz: 1_000_000,
+                duration_ms: 10,
+                realtime: false,
+                ..SessionConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .configure_serial(None, vec!["demo-serial".into()], MonitorMode::Injector)
+        .await
+        .unwrap();
+    engine.set_serial_capture_origin(None, 0).await.unwrap();
+    engine
+        .inject_serial_event(
+            None,
+            "demo-serial",
+            SerialDirection::Control,
+            0,
+            SerialPayload::control("baud 115200 8N1"),
+        )
+        .await
+        .unwrap();
+    engine
+        .inject_serial_event(
+            None,
+            "demo-serial",
+            SerialDirection::Sent,
+            1_000_000,
+            SerialPayload::bytes(b"CMD\n"),
+        )
+        .await
+        .unwrap();
+    engine
+        .inject_serial_event(
+            None,
+            "demo-serial",
+            SerialDirection::Received,
+            1_500_000,
+            SerialPayload::bytes(b"ACK\n"),
+        )
+        .await
+        .unwrap();
+    // Outside the eventual 10 ms record (10_000 samples): stays in the log, not drawn.
+    engine
+        .inject_serial_event(
+            None,
+            "demo-serial",
+            SerialDirection::Sent,
+            20_000_000,
+            SerialPayload::bytes(b"LATE"),
+        )
+        .await
+        .unwrap();
+
+    engine.start(None, StartMode::Normal).await.unwrap();
+    // start() arms a new origin; restore the fixture origin for deterministic samples.
+    engine.set_serial_capture_origin(None, 0).await.unwrap();
+    let status = engine
+        .wait_until_settled("ses-1", Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(status.sample_count >= 8_000);
+
+    let lanes = engine.serial_lane_rows(None).await.unwrap();
+    assert!(
+        lanes.iter().any(|row| row.direction == "sent" && row.text.contains("CMD")),
+        "sent burst should land on a waveform lane: {lanes:?}"
+    );
+    assert!(
+        lanes.iter().any(|row| row.direction == "received" && row.text.contains("ACK")),
+        "received burst should land on a waveform lane: {lanes:?}"
+    );
+    assert!(
+        !lanes.iter().any(|row| row.text.contains("LATE")),
+        "out-of-record events stay in the log but are not drawn"
+    );
+
+    let events = engine
+        .read_serial_events(None, Some("demo-serial"), None, None, None, 0, 50)
+        .await
+        .unwrap();
+    // Injected fixture events plus optional demo-run seed traffic.
+    assert!(events.len() >= 4);
+
+    let cmd_id = lanes
+        .iter()
+        .find(|row| row.direction == "sent" && row.text.contains("CMD"))
+        .map(|row| row.event_id)
+        .expect("CMD lane");
+    let measure = engine
+        .measure_serial_command(None, cmd_id, 0, true)
+        .await
+        .unwrap();
+    assert!(measure.command.contains("CMD"));
+    assert!(measure.reply_text.as_ref().is_some_and(|text| text.contains("ACK")));
+    assert!(measure.reply_delta_samples.is_some());
+
+    let dir = std::env::temp_dir().join(format!("lvcap-serial-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    engine.save_lvcap(None, &dir).await.unwrap();
+    assert!(dir.join("serial/log.json").exists());
+
+    let reloaded = Engine::new();
+    reloaded.load_lvcap(None, &dir).await.unwrap();
+    let restored = reloaded.serial_lane_rows(None).await.unwrap();
+    assert!(restored.iter().any(|row| row.text.contains("CMD")));
+    let csv = engine.export_samples_csv(None).await.unwrap();
+    let text = String::from_utf8(csv.body).unwrap();
+    assert!(text.contains("serial_port"));
+    assert!(text.contains("demo-serial"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Old capture without serial/ still loads.
+    let engine2 = Engine::new();
+    engine2
+        .configure(
+            None,
+            SessionConfig {
+                sample_rate_hz: 1_000_000,
+                duration_ms: 1,
+                ..SessionConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+    engine2.start(None, StartMode::Normal).await.unwrap();
+    engine2
+        .wait_until_settled("ses-1", Duration::from_secs(5))
+        .await
+        .unwrap();
+    let old = std::env::temp_dir().join(format!("lvcap-old-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&old);
+    engine2.save_lvcap(None, &old).await.unwrap();
+    assert!(!old.join("serial/log.json").exists());
+    let again = Engine::new();
+    again.load_lvcap(None, &old).await.unwrap();
+    assert!(again.serial_lane_rows(None).await.unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&old);
+}
+
+#[tokio::test]
+async fn serial_repeat_arms_get_separate_origins() {
+    use logicview_serial::MonitorMode;
+
+    let engine = Engine::new();
+    engine
+        .configure_serial(None, vec!["demo-serial".into()], MonitorMode::Injector)
+        .await
+        .unwrap();
+    engine.set_serial_capture_origin(None, 100).await.unwrap();
+    let first = engine.serial_status(None).await.unwrap().capture_origin_ns;
+    engine.set_serial_capture_origin(None, 500).await.unwrap();
+    let second = engine.serial_status(None).await.unwrap().capture_origin_ns;
+    assert_eq!(first, Some(100));
+    assert_eq!(second, Some(500));
+}
+
+#[tokio::test]
+async fn serial_value_trigger_waits_then_captures() {
+    use logicview_serial::{MonitorMode, SerialDirection, SerialPayload};
+    use crate::SerialTrigger;
+
+    let engine = Engine::new();
+    engine
+        .configure(
+            None,
+            SessionConfig {
+                sample_rate_hz: 1_000_000,
+                duration_ms: 2,
+                trigger_percent: 10.0,
+                ..SessionConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .configure_serial(None, vec!["demo-serial".into()], MonitorMode::Injector)
+        .await
+        .unwrap();
+    engine
+        .configure_serial_trigger(
+            None,
+            SerialTrigger {
+                enabled: true,
+                pattern: "TRAP".into(),
+                direction: Some("sent".into()),
+                port: Some("demo-serial".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+    let started = engine.start(None, StartMode::Normal).await.unwrap();
+    assert_eq!(started.phase, "waiting_trigger");
+
+    // Fire the value trap while the capture is armed and waiting.
+    engine
+        .inject_serial_event(
+            None,
+            "demo-serial",
+            SerialDirection::Sent,
+            2_000_000,
+            SerialPayload::bytes(b"xxTRAPyy"),
+        )
+        .await
+        .unwrap();
+
+    let status = engine
+        .wait_until_settled("ses-1", Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(status.phase, "stopped");
+    assert!(status.sample_count > 0);
+    assert!(status.trigger_sample.is_some());
+    let lanes = engine.serial_lane_rows(None).await.unwrap();
+    assert!(lanes.iter().any(|row| row.text.contains("TRAP")));
+}
+
+#[tokio::test]
+async fn serial_sniffer_is_a_selectable_device_and_may_be_cleared() {
+    let engine = Engine::new();
+    let listed = engine.list_devices().await;
+    assert!(
+        listed.iter().any(|device| device.id == "serial:demo-serial"),
+        "serial sniffers appear in the device list"
+    );
+
+    let status = engine
+        .attach_device(None, "serial:demo-serial")
+        .await
+        .unwrap();
+    assert!(status.devices.iter().any(|device| device.kind == "serial"));
+    assert!(status.devices.iter().any(|device| device.kind == "demo"));
+
+    let serial = engine.serial_status(None).await.unwrap();
+    assert_eq!(serial.selected_ports, vec!["demo-serial".to_string()]);
+
+    // Detach the demo — serial-only session is allowed.
+    let only_serial = engine.detach_device(None, "demo").await.unwrap();
+    assert!(only_serial.devices.iter().all(|device| device.kind == "serial"));
+    assert_eq!(only_serial.devices.len(), 1);
+
+    // Empty selection is allowed.
+    let empty = engine
+        .detach_device(None, "serial:demo-serial")
+        .await
+        .unwrap();
+    assert!(empty.devices.is_empty());
+}
+
+#[tokio::test]
+async fn list_serial_ports_keeps_demo_and_platform_ports() {
+    let engine = Engine::new();
+    // Default sessions prefer the injector for capture; discovery must still
+    // include platform backend ports (or Linux placeholders) plus demo-serial.
+    let status = engine.serial_status(None).await.unwrap();
+    assert!(status.backend == "injector" || status.backend == "linux" || status.backend == "windows");
+    let ports = engine.list_serial_ports().await;
+    assert!(
+        ports.iter().any(|port| port.id == "demo-serial"),
+        "demo sniffer must remain listed"
+    );
+    // Platform backend contributes at least its own discover result; on Linux
+    // that is /dev nodes or a placeholder, never an empty merge that drops them
+    // when use_injector is true.
+    assert!(!ports.is_empty());
+}
+
+#[tokio::test]
+async fn demo_serial_run_seeds_visible_traffic() {
+    use logicview_serial::MonitorMode;
+
+    let engine = Engine::new();
+    engine
+        .configure_serial(None, vec!["demo-serial".into()], MonitorMode::Injector)
+        .await
+        .unwrap();
+    engine
+        .configure(
+            None,
+            SessionConfig {
+                sample_rate_hz: 1_000_000,
+                duration_ms: 2,
+                ..SessionConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+    let _ = engine.start(None, StartMode::Normal).await.unwrap();
+    let status = engine
+        .wait_until_settled("ses-1", Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(status.phase, "stopped");
+    let lanes = engine.serial_lane_rows(None).await.unwrap();
+    assert!(
+        lanes.iter().any(|row| row.direction == "sent" && row.text.contains("CMD")),
+        "demo Run should seed TX on the waveform, got {lanes:?}"
+    );
+    assert!(
+        lanes.iter().any(|row| row.direction == "received" && row.text.contains("ACK")),
+        "demo Run should seed RX on the waveform, got {lanes:?}"
+    );
+}

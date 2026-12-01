@@ -6,10 +6,20 @@
 //! `total`.
 
 use logicview_analysis::bit_at;
+use logicview_serial::SerialEvent;
 use logicview_store::write_xlsx;
 
 /// Excel's limit on data rows, leaving room for the header.
 pub const MAX_TABLE_ROWS: u64 = 1_048_575;
+
+/// One serial event copied for CSV export.
+pub struct SerialExportRow {
+    pub host_time_ns: u64,
+    pub sample: Option<u64>,
+    pub port: String,
+    pub direction: String,
+    pub payload: String,
+}
 
 /// Owned sample data copied from the engine so table rendering does not hold its state lock.
 pub struct SampleSnapshot {
@@ -19,6 +29,7 @@ pub struct SampleSnapshot {
     pub len: u64,
     pub analog_name: String,
     pub analog: Vec<f32>,
+    pub serial: Vec<SerialExportRow>,
 }
 
 /// Rendered table bytes with row counts that make export truncation visible to clients.
@@ -46,11 +57,64 @@ pub fn render_csv(snap: &SampleSnapshot) -> SampleFile {
         }
         push_csv_row(&mut out, &cells);
     }
+    append_serial_csv(&mut out, snap);
     SampleFile {
         body: out.into_bytes(),
         rows,
         total: snap.len,
     }
+}
+
+/// Appends a serial-event section so CSV export includes the host serial log.
+fn append_serial_csv(out: &mut String, snap: &SampleSnapshot) {
+    if snap.serial.is_empty() {
+        return;
+    }
+    out.push('\n');
+    push_csv_row(
+        out,
+        &[
+            "serial_host_time_ns".into(),
+            "serial_sample".into(),
+            "serial_port".into(),
+            "serial_direction".into(),
+            "serial_payload".into(),
+        ],
+    );
+    for row in &snap.serial {
+        push_csv_row(
+            out,
+            &[
+                row.host_time_ns.to_string(),
+                row.sample
+                    .map(|sample| sample.to_string())
+                    .unwrap_or_default(),
+                row.port.clone(),
+                row.direction.clone(),
+                row.payload.clone(),
+            ],
+        );
+    }
+}
+
+/// Builds export rows from session serial events.
+pub fn serial_export_rows(
+    events: &[SerialEvent],
+    capture_origin_ns: Option<u64>,
+    sample_rate_hz: u64,
+) -> Vec<SerialExportRow> {
+    events
+        .iter()
+        .map(|event| SerialExportRow {
+            host_time_ns: event.host_time_ns,
+            sample: capture_origin_ns.and_then(|origin| {
+                logicview_serial::host_time_to_sample(event.host_time_ns, origin, sample_rate_hz)
+            }),
+            port: event.port.clone(),
+            direction: event.direction.as_str().into(),
+            payload: event.text(),
+        })
+        .collect()
 }
 
 /// Builds a spreadsheet from original sample values, subject to the row ceiling.
@@ -184,6 +248,7 @@ mod tests {
             len: 2,
             analog_name: "SINE".into(),
             analog: vec![0.25, -0.5],
+            serial: Vec::new(),
         }
     }
 

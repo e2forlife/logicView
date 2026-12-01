@@ -609,6 +609,38 @@ pub async fn invoke(engine: &Engine, tool: &str, args: &Value) -> Result<Value, 
             let status = engine.stop(session).await.map_err(|err| err.to_string())?;
             Ok(capture_payload(&status, false))
         }
+        "list_serial_ports" => Ok(json!(engine.list_serial_ports().await)),
+        "read_serial_events" => {
+            let port = args.get("port").and_then(|value| value.as_str());
+            let direction = args
+                .get("direction")
+                .and_then(|value| value.as_str())
+                .and_then(logicview_engine::SerialDirection::parse);
+            let offset = args
+                .get("offset")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0) as usize;
+            let limit = args
+                .get("limit")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(200) as usize;
+            let rows = engine
+                .read_serial_events(
+                    session,
+                    port,
+                    direction,
+                    args.get("start").and_then(|value| value.as_u64()),
+                    args.get("end").and_then(|value| value.as_u64()),
+                    offset,
+                    limit,
+                )
+                .await
+                .map_err(|err| err.to_string())?;
+            Ok(json!({
+                "rows": rows,
+                "count": rows.len(),
+            }))
+        }
         "capture_status" | "list_sessions" => {
             if tool == "list_sessions" {
                 let (sessions, active) = engine.list_sessions().await;
@@ -1011,6 +1043,15 @@ fn tool_defs() -> Vec<Value> {
             "query": {"type": "string", "description": "Optional text or byte-pattern filter."}
         }), &[], true),
         tool("list_sessions", "List session IDs and the active session. Pass an ID as session to session-scoped tools.", json!({}), &[], false),
+        tool("list_serial_ports", "List host serial ports available for passive sniff, virtual-port, or injector demo modes.", json!({}), &[], false),
+        tool("read_serial_events", "Read host serial log events with annotation-style filters (session, port, direction, sample range, offset, limit). This is host serial traffic, not the UART pin decoder.", json!({
+            "port": {"type": "string", "description": "Filter by serial port id."},
+            "direction": {"type": "string", "enum": ["sent", "received", "control"], "description": "Filter by direction."},
+            "start": {"type": "integer", "minimum": 0, "description": "Include events at or after this sample."},
+            "end": {"type": "integer", "minimum": 0, "description": "Include events before this exclusive sample."},
+            "offset": {"type": "integer", "minimum": 0, "default": 0},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 5000, "default": 200}
+        }), &[], true),
     ]
 }
 
@@ -1157,6 +1198,8 @@ mod tests {
             "set_cursors",
             "export_annotations",
             "list_sessions",
+            "list_serial_ports",
+            "read_serial_events",
         ];
         assert_eq!(names.len(), tools.len());
         assert_eq!(names, expected.into_iter().collect());

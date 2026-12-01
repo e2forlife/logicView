@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use logicview_capture::Feed;
+use logicview_serial::SerialBackend;
 
 use super::{EngineEvent, Shared};
 
@@ -44,6 +45,7 @@ pub(crate) async fn drive(
             if state.slots[index].session.generation() != generation {
                 break;
             }
+            state.slots[index].serial.ingest_polled();
             let mut failed = None;
             match feed {
                 Feed::Header(header) => {
@@ -62,6 +64,9 @@ pub(crate) async fn drive(
                     Err(err) => failed = Some(err.to_string()),
                 },
                 Feed::End => {
+                    state.slots[index].serial.ingest_polled();
+                    let _ = state.slots[index].serial.backend.stop();
+                    let _ = state.slots[index].serial.injector.stop();
                     state.slots[index].session.finish();
                     super::decode_cmd::rerun(&mut state.slots[index]);
                     clear_run(&mut state, &id, generation);
