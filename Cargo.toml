@@ -7,6 +7,7 @@ members = [
     "crates/logicview-analysis",
     "crates/logicview-decode",
     "crates/logicview-capture",
+    "crates/logicview-serial",
     "crates/logicview-store",
     "crates/logicview-engine",
     "crates/logicview-mcp",
@@ -33,3 +34,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+

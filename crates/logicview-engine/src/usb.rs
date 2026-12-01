@@ -240,6 +240,8 @@ async fn clear_samples(shared: &Shared, id: &str, generation: u64) {
         } else {
             Phase::Arming
         };
+        // Each repeat/loop record gets its own serial capture origin.
+        super::serial_cmd::arm_serial_for_capture(slot, None);
     }
 }
 

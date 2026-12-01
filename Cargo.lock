@@ -1530,6 +1530,7 @@ dependencies = [
  "logicview-decode",
  "logicview-hal",
  "logicview-proto",
+ "logicview-serial",
  "logicview-store",
  "serde",
  "serde_json",
@@ -1570,9 +1571,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "logicview-serial"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "logicview-store"
 version = "0.1.0"
 dependencies = [
+ "logicview-serial",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

@@ -23,6 +23,7 @@
 mod decode_cmd;
 mod run;
 mod samples_export;
+mod serial_cmd;
 mod usb;
 
 #[cfg(test)]
@@ -52,6 +53,10 @@ pub use logicview_analysis::{CursorSpan, PulseMetrics};
 pub use logicview_capture::{
     AnalogColumn, Column, RunPolicy, SessionConfig, StartMode, TriggerKind,
 };
+pub use logicview_serial::{
+    MonitorMode, SerialDirection, SerialEvent, SerialPayload, SerialPortInfo,
+};
+pub use serial_cmd::{SerialCommandMeasure, SerialLaneRow, SerialStatus};
 
 const MAX_SESSIONS: usize = 8;
 
@@ -290,6 +295,7 @@ struct Slot {
     cursors: [Option<u64>; 2],
     measurements: Vec<SavedMeasurement>,
     next_measure: u64,
+    serial: serial_cmd::SessionSerial,
 }
 
 /// Mutable workspace state protected by the engine's asynchronous mutex.
@@ -767,6 +773,7 @@ impl Engine {
                 let source = slot.session.begin(packed, mode, waves)?;
                 slot.session.config.channel_enable = mask;
                 slot.annotations.clear();
+                serial_cmd::arm_serial_for_capture(slot, None);
                 let generation = slot.session.generation();
                 let realtime = slot.session.config.realtime;
                 let rate = slot.session.config.sample_rate_hz;
@@ -1023,6 +1030,7 @@ impl Engine {
             slot.channel_names = names;
             slot.channel_colors = colors;
             slot.annotations.clear();
+            serial_cmd::arm_serial_for_capture(slot, None);
             let generation = slot.session.generation();
             let stop = Arc::new(AtomicBool::new(false));
             let image = slot.session.arm.clone();
@@ -1103,6 +1111,7 @@ impl Engine {
                     ));
                 }
                 let samples = slot.session.begin_combined(config, width)?;
+                serial_cmd::arm_serial_for_capture(slot, None);
                 (
                     slot.session.generation(),
                     slot.session.config.discard_on_stop,
@@ -1381,13 +1390,19 @@ impl Engine {
         if len == 0 {
             return Err(EngineError::Device("nothing captured yet".into()));
         }
+        let rate = slot.session.config.sample_rate_hz.max(1);
         Ok(samples_export::SampleSnapshot {
-            rate: slot.session.config.sample_rate_hz.max(1),
+            rate,
             names: slot.channel_names.clone(),
             packed: slot.session.store.to_channels(),
             len,
             analog_name: ANALOG_NAME.into(),
             analog: slot.session.analog.samples().to_vec(),
+            serial: samples_export::serial_export_rows(
+                &slot.serial.events,
+                slot.serial.capture_origin_ns,
+                rate,
+            ),
         })
     }
 
@@ -1429,6 +1444,7 @@ impl Engine {
             manifest,
             logic: slot.session.store.to_channels(),
             analog: slot.session.analog.samples().to_vec(),
+            serial: slot.serial.to_store(),
         })
     }
 
@@ -1489,6 +1505,7 @@ impl Engine {
         remember_catalog(slot);
         slot.decoders.clear();
         slot.annotations.clear();
+        slot.serial.from_store(data.serial);
         let is_active = slot.id == active;
         Ok(slot.status(is_active))
     }
@@ -1582,6 +1599,7 @@ impl Slot {
             cursors: [None, None],
             measurements: Vec::new(),
             next_measure: 1,
+            serial: serial_cmd::SessionSerial::new(),
         };
         let _ = install_demo_ids(&mut slot, &["demo".to_string()]);
         slot

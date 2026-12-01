@@ -73,6 +73,13 @@ const state = {
   waitKind: "",
   deviceList: [],
   profiles: [],
+  serialPorts: [],
+  serialStatus: null,
+  serialLanes: [],
+  serialSelected: new Set(["demo-serial"]),
+  serialMode: "injector",
+  serialMeasure: null,
+  serialSelectedEvent: null,
 };
 
 const settings = {
@@ -646,7 +653,36 @@ function displayRows() {
   for (const group of groups) {
     if (!placed.has(group.id)) placeGroup(group);
   }
+  for (const row of serialDisplayRows()) out.push(row);
   return out;
+}
+
+function serialDisplayRows() {
+  const ports = [...new Set((state.serialLanes || []).map((row) => row.port))];
+  if (!ports.length && state.serialSelected && state.serialSelected.size) {
+    return [...state.serialSelected].flatMap((port) => [
+      serialLaneRow(port, "sent"),
+      serialLaneRow(port, "received"),
+    ]);
+  }
+  return ports.flatMap((port) => [
+    serialLaneRow(port, "sent"),
+    serialLaneRow(port, "received"),
+  ]);
+}
+
+function serialLaneRow(port, direction) {
+  const key = "serial:" + port + ":" + direction;
+  return {
+    key,
+    kind: "serial",
+    channel: 0,
+    name: port + " " + (direction === "sent" ? "TX host" : "RX host"),
+    color: storedColor(key, direction === "sent" ? "#ff8a5b" : "#3dcc8e"),
+    device: "",
+    port,
+    direction,
+  };
 }
 
 function probeForRow(row) {
@@ -668,7 +704,7 @@ function channelIsEnabled(index) {
 }
 
 function rowEnabled(row) {
-  if (row.kind === "lane" || row.kind === "condense" || row.kind === "decode") return true;
+  if (row.kind === "lane" || row.kind === "condense" || row.kind === "decode" || row.kind === "serial") return true;
   if (row.kind === "bus" || row.kind === "group") {
     if (row.bus && row.bus.decode) return true;
     const indexes = row.bus ? descendantChannels(row.bus) : [];
@@ -1813,6 +1849,7 @@ function drawWave() {
   drawBuses(ctx, layout);
   drawCondensedRows(ctx, w, layout);
   drawDecodeOverlay(ctx, w, metrics);
+  drawSerialLanes(ctx, w, layout);
   ctx.restore();
   for (const item of layout) {
     const row = item.row;
@@ -2127,6 +2164,7 @@ function busRadixLabel(bus) {
 
 function rowKindLabel(row) {
   if (row.kind === "group") return "Label";
+  if (row.kind === "serial") return row.direction === "sent" ? "Host TX" : "Host RX";
   if (row.kind === "condense" || row.kind === "decode") {
     if (row.bus && row.bus.analog) return "Analog";
     return DECODE_FORMATS[decodeFormat(row.decoderId)] || "Hex";
@@ -2338,6 +2376,27 @@ function drawStepSeries(ctx, rows, top, bot, color, valueOf) {
     ctx.lineTo(x1, y);
   }
   ctx.stroke();
+}
+
+function drawSerialLanes(ctx, canvasW, layout) {
+  const lanes = state.serialLanes || [];
+  if (!lanes.length) return;
+  ctx.save();
+  ctx.font = "12px sans-serif";
+  ctx.textBaseline = "middle";
+  for (const item of layout) {
+    const row = item.row;
+    if (row.kind !== "serial" || state.hidden.has(row.key)) continue;
+    const rows = lanes.filter((lane) => lane.port === row.port && lane.direction === row.direction);
+    if (!rows.length) continue;
+    const pad = Math.max(8, item.height * 0.22);
+    const bandTop = item.top + pad;
+    const bandBot = item.top + item.height - pad;
+    const hexH = Math.min(48, Math.max(16, bandBot - bandTop));
+    const mid = (bandTop + bandBot) / 2;
+    drawHexagons(ctx, rows, mid - hexH / 2, mid + hexH / 2, traceColor(row.color), canvasW, (entry) => entry.text || "", 0.82, true);
+  }
+  ctx.restore();
 }
 
 function drawCondensedRows(ctx, canvasW, layout) {
@@ -3334,7 +3393,48 @@ function panelHtml(name) {
     <h3>Drag measurements</h3>
     <div id="span-list"></div>
     <h3>Saved pulses</h3>
-    <div id="saved-measures"></div>`;
+    <div id="saved-measures"></div>
+    ${serialPanelHtml()}`;
+}
+
+function serialPanelHtml() {
+  const status = state.serialStatus || {};
+  const ports = state.serialPorts || [];
+  const mode = state.serialMode || "injector";
+  const baud = status.baud_note ? escapeHtml(status.baud_note) : "No control events yet";
+  const message = status.message ? `<p class="hint">${escapeHtml(status.message)}</p>` : "";
+  const passiveNote = status.capabilities && !status.capabilities.passive_available
+    ? `<p class="hint">${escapeHtml(status.capabilities.passive_message || "Passive sniff unavailable.")}</p>`
+    : "";
+  const list = ports.map((port) => {
+    const checked = state.serialSelected.has(port.id) ? " checked" : "";
+    return `<label class="check"><input type="checkbox" data-serial-port="${escapeHtml(port.id)}"${checked}> ${escapeHtml(port.name || port.id)}</label>`;
+  }).join("") || `<p class="hint">No ports listed.</p>`;
+  const measure = state.serialMeasure;
+  const measureHtml = measure
+    ? `<p class="hint">Command ${escapeHtml(measure.command)} → edge ${measure.edge_delta_samples != null ? measure.edge_delta_samples + " samples / " + Number(measure.edge_delta_seconds).toExponential(3) + " s" : "n/a"}; reply ${measure.reply_text ? escapeHtml(measure.reply_text) + " @ " + measure.reply_delta_samples + " samples" : "n/a"}</p>`
+    : `<p class="hint">Select a sent burst, then measure command→edge on the chosen logic channel. Cursor pairs still measure the same span.</p>`;
+  return `<h3>Serial (host)</h3>
+    <p class="hint">Records host COM/USB-serial traffic another program owns. Not the UART pin decoder. Sniff time is when the host finished the request; USB-serial latency is often a fraction of a ms to a few ms.</p>
+    ${passiveNote}
+    ${message}
+    <label class="field">Mode
+      <select id="serial-mode">
+        <option value="injector"${mode === "injector" ? " selected" : ""}>Injector / demo</option>
+        <option value="passive"${mode === "passive" ? " selected" : ""}>Passive sniff</option>
+        <option value="virtual_port"${mode === "virtual_port" ? " selected" : ""}>Virtual port (explicit, not passive)</option>
+      </select>
+    </label>
+    <div id="serial-port-list">${list}</div>
+    <p class="hint">Baud / line: ${baud}</p>
+    <button class="block" id="serial-apply" type="button">Apply port selection</button>
+    <button class="block" id="serial-clear" type="button">Clear serial log</button>
+    <button class="block" id="serial-demo-inject" type="button">Inject demo TX/RX</button>
+    <label class="field">Measure channel
+      <input id="serial-measure-channel" type="number" min="0" value="0">
+    </label>
+    <button class="block" id="serial-measure" type="button">Command → edge / reply</button>
+    <div id="serial-measure-readout">${measureHtml}</div>`;
 }
 
 function streamCeiling(bands) {
@@ -3839,8 +3939,144 @@ function bindPanel(name) {
     document.getElementById("keep-measure").addEventListener("click", keepMeasurement);
     refreshMeasurements();
     renderMeasureList();
+    bindSerialPanel();
   }
   if (name === "export") bindExportForm("panel");
+}
+
+function bindSerialPanel() {
+  const mode = document.getElementById("serial-mode");
+  if (mode) {
+    mode.addEventListener("change", () => {
+      state.serialMode = mode.value;
+    });
+  }
+  const apply = document.getElementById("serial-apply");
+  if (apply) {
+    apply.addEventListener("click", async () => {
+      const selected = [...document.querySelectorAll("[data-serial-port]:checked")].map((box) => box.getAttribute("data-serial-port"));
+      state.serialSelected = new Set(selected);
+      state.serialMode = (document.getElementById("serial-mode") || {}).value || state.serialMode;
+      await api({
+        cmd: "configure_serial",
+        session: state.active,
+        ports: selected,
+        mode: state.serialMode,
+      });
+      await refreshSerial();
+      if (state.tab === "measure") selectTab("measure");
+    });
+  }
+  const clear = document.getElementById("serial-clear");
+  if (clear) {
+    clear.addEventListener("click", async () => {
+      await api({ cmd: "clear_serial", session: state.active });
+      state.serialMeasure = null;
+      await refreshSerial();
+      if (state.tab === "measure") selectTab("measure");
+    });
+  }
+  const inject = document.getElementById("serial-demo-inject");
+  if (inject) {
+    inject.addEventListener("click", async () => {
+      await api({
+        cmd: "configure_serial",
+        session: state.active,
+        ports: ["demo-serial"],
+        mode: "injector",
+      });
+      const origin = 0;
+      await api({ cmd: "set_serial_capture_origin", session: state.active, origin_ns: origin });
+      const encoder = new TextEncoder();
+      await api({
+        cmd: "inject_serial_event",
+        session: state.active,
+        port: "demo-serial",
+        direction: "control",
+        host_time_ns: 0,
+        control: "baud 115200 8N1",
+      });
+      await api({
+        cmd: "inject_serial_event",
+        session: state.active,
+        port: "demo-serial",
+        direction: "sent",
+        host_time_ns: 1_000_000,
+        bytes: Array.from(encoder.encode("CMD\\n".replace("\\n", "\n"))),
+      });
+      await api({
+        cmd: "inject_serial_event",
+        session: state.active,
+        port: "demo-serial",
+        direction: "received",
+        host_time_ns: 1_500_000,
+        bytes: Array.from(encoder.encode("ACK\\n".replace("\\n", "\n"))),
+      });
+      state.serialSelected = new Set(["demo-serial"]);
+      state.serialMode = "injector";
+      await refreshSerial();
+      state.gutterSig = "";
+      renderChrome();
+      drawWave();
+      if (state.tab === "measure") selectTab("measure");
+    });
+  }
+  const measure = document.getElementById("serial-measure");
+  if (measure) {
+    measure.addEventListener("click", async () => {
+      const lanes = state.serialLanes || [];
+      const sent = lanes.find((row) => row.direction === "sent") || lanes[0];
+      if (!sent) {
+        statusEl.textContent = "No sent serial burst to measure";
+        return;
+      }
+      const channel = Number((document.getElementById("serial-measure-channel") || {}).value || 0);
+      state.serialMeasure = await api({
+        cmd: "measure_serial_command",
+        session: state.active,
+        event_id: sent.event_id,
+        channel,
+        rising: true,
+      });
+      if (state.serialMeasure && state.serialMeasure.command_sample != null) {
+        const a = state.serialMeasure.command_sample;
+        const b = state.serialMeasure.edge_sample != null
+          ? state.serialMeasure.edge_sample
+          : state.serialMeasure.reply_sample;
+        if (b != null) {
+          view().measures.push({
+            id: state.nextMeasure++,
+            a,
+            b,
+            label: state.serialMeasure.command,
+          });
+          await api({ cmd: "set_cursor", session: state.active, which: 0, sample: a });
+          await api({ cmd: "set_cursor", session: state.active, which: 1, sample: b });
+          state.cursors = [a, b];
+        }
+      }
+      if (state.tab === "measure") selectTab("measure");
+      drawWave();
+    });
+  }
+  refreshSerial();
+}
+
+async function refreshSerial() {
+  if (!state.active) return;
+  try {
+    state.serialPorts = await api({ cmd: "list_serial_ports" });
+    state.serialStatus = await api({ cmd: "serial_status", session: state.active });
+    if (state.serialStatus && Array.isArray(state.serialStatus.selected_ports)) {
+      state.serialSelected = new Set(state.serialStatus.selected_ports.length
+        ? state.serialStatus.selected_ports
+        : [...state.serialSelected]);
+      state.serialMode = state.serialStatus.mode || state.serialMode;
+    }
+    state.serialLanes = await api({ cmd: "serial_lane_rows", session: state.active });
+  } catch (_) {
+    state.serialLanes = state.serialLanes || [];
+  }
 }
 
 function renderMarkerList() {
@@ -4876,6 +5112,7 @@ function scheduleWaveformAnnotations(panning = false) {
 }
 
 async function loadAnnotations() {
+  await refreshSerial();
   if (!state.active) return;
   try {
     if (!state.decoders.length) {

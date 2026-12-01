@@ -18,6 +18,7 @@ use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
 
+use logicview_serial::{MonitorMode, SerialEvent};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zip::write::SimpleFileOptions;
@@ -77,12 +78,27 @@ pub struct ChannelManifest {
     pub color: String,
 }
 
+/// Optional host serial log persisted beside logic samples.
+///
+/// Older captures omit this member; readers treat a missing file as `None`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct SerialLogData {
+    pub selected_ports: Vec<String>,
+    #[serde(default)]
+    pub mode: MonitorMode,
+    pub capture_origin_ns: Option<u64>,
+    #[serde(default)]
+    pub events: Vec<SerialEvent>,
+}
+
 /// Transport-neutral capture contents shared by archive readers and writers.
 #[derive(Clone, Debug)]
 pub struct ArchiveData {
     pub manifest: Manifest,
     pub logic: Vec<Vec<u8>>,
     pub analog: Vec<f32>,
+    /// Present when the session recorded host serial traffic.
+    pub serial: Option<SerialLogData>,
 }
 
 /// Saves capture metadata and sample streams as a native capture directory.
@@ -102,6 +118,13 @@ pub fn write_directory(path: &Path, data: &ArchiveData) -> Result<(), StoreError
     if !data.analog.is_empty() {
         fs::create_dir_all(path.join("analog"))?;
         fs::write(path.join("analog/0.f32"), f32_bytes(&data.analog))?;
+    }
+    if let Some(serial) = &data.serial {
+        fs::create_dir_all(path.join("serial"))?;
+        fs::write(
+            path.join("serial/log.json"),
+            serde_json::to_vec_pretty(serial)?,
+        )?;
     }
     Ok(())
 }
@@ -124,10 +147,12 @@ pub fn read_directory(path: &Path) -> Result<ArchiveData, StoreError> {
     } else {
         Vec::new()
     };
+    let serial = read_serial_file(&path.join("serial/log.json"))?;
     Ok(ArchiveData {
         manifest,
         logic,
         analog,
+        serial,
     })
 }
 
@@ -227,6 +252,10 @@ fn write_zip_to<W: Write + std::io::Seek>(writer: W, data: &ArchiveData) -> Resu
         zip.start_file("analog/0.f32", opts)?;
         zip.write_all(&f32_bytes(&data.analog))?;
     }
+    if let Some(serial) = &data.serial {
+        zip.start_file("serial/log.json", opts)?;
+        zip.write_all(&serde_json::to_vec_pretty(serial)?)?;
+    }
     Ok(zip.finish()?)
 }
 
@@ -260,10 +289,19 @@ fn read_zip_reader<R: Read + std::io::Seek>(reader: R) -> Result<ArchiveData, St
         }
         Err(_) => Vec::new(),
     };
+    let serial = match archive.by_name("serial/log.json") {
+        Ok(mut file) => {
+            let mut text = String::new();
+            file.read_to_string(&mut text)?;
+            Some(serde_json::from_str(&text)?)
+        }
+        Err(_) => None,
+    };
     Ok(ArchiveData {
         manifest,
         logic,
         analog,
+        serial,
     })
 }
 
@@ -388,7 +426,17 @@ pub fn read_dsl_bytes(bytes: &[u8]) -> Result<ArchiveData, StoreError> {
         },
         logic,
         analog: Vec::new(),
+        serial: None,
     })
+}
+
+/// Loads an optional serial log next to a native capture directory.
+fn read_serial_file(path: &Path) -> Result<Option<SerialLogData>, StoreError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(path)?;
+    Ok(Some(serde_json::from_str(&text)?))
 }
 
 /// Extracts capture metadata and probe names from the supported session header text.
@@ -485,7 +533,36 @@ mod tests {
             },
             logic: vec![vec![0x0F, 0xF0, 0x00, 0xFF, 0x01, 0x02, 0x03, 0x04]],
             analog: vec![0.0, 0.5, -0.25, 1.0],
+            serial: None,
         }
+    }
+
+    /// Checks that an optional serial log round-trips and that older archives stay loadable.
+    #[test]
+    fn serial_log_is_optional_and_round_trips() {
+        let mut data = sample();
+        data.serial = Some(SerialLogData {
+            selected_ports: vec!["demo-serial".into()],
+            mode: MonitorMode::Injector,
+            capture_origin_ns: Some(1_000),
+            events: vec![logicview_serial::SerialEvent {
+                id: 1,
+                port: "demo-serial".into(),
+                direction: logicview_serial::SerialDirection::Sent,
+                host_time_ns: 2_000,
+                payload: logicview_serial::SerialPayload::bytes(b"Hi"),
+            }],
+        });
+        let bytes = write_zip_bytes(&data).unwrap();
+        let loaded = read_zip_bytes(&bytes).unwrap();
+        assert_eq!(loaded.serial, data.serial);
+
+        let mut old = sample();
+        old.serial = None;
+        let old_bytes = write_zip_bytes(&old).unwrap();
+        let old_loaded = read_zip_bytes(&old_bytes).unwrap();
+        assert!(old_loaded.serial.is_none());
+        assert_eq!(old_loaded.logic, old.logic);
     }
 
     /// Checks that both native storage forms preserve metadata and sample values.

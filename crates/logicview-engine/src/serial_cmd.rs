@@ -1,0 +1,538 @@
+//! Session-owned host serial log and measurement helpers.
+//!
+//! Serial bytes stay out of [`logicview_capture::LogicStore`]. The engine keeps
+//! the raw event log on the session slot, maps host times onto the armed
+//! capture origin, and exposes annotation-style rows for waveform lanes.
+
+use logicview_analysis::find_edge;
+use logicview_serial::{
+    active_backend, assign_samples, command_to_edge, command_to_reply, group_bursts, next_reply,
+    search_lines, BackendCapabilities, InjectorBackend, MonitorMode, SerialBackend, SerialBurst,
+    SerialDirection, SerialError, SerialEvent, SerialPayload, SerialPortInfo, DEFAULT_IDLE_GAP_NS,
+};
+use logicview_store::SerialLogData;
+use serde::Serialize;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use super::{AnnotationRow, Engine, EngineError, Slot};
+
+/// Client-facing serial monitor status for the side panel.
+#[derive(Clone, Debug, Serialize)]
+pub struct SerialStatus {
+    pub backend: String,
+    pub capabilities: BackendCapabilities,
+    pub mode: MonitorMode,
+    pub selected_ports: Vec<String>,
+    pub running: bool,
+    pub capture_origin_ns: Option<u64>,
+    pub event_count: usize,
+    pub baud_note: Option<String>,
+    pub message: String,
+}
+
+/// Annotation-style lane row for sent/received bursts.
+#[derive(Clone, Debug, Serialize)]
+pub struct SerialLaneRow {
+    pub port: String,
+    pub direction: String,
+    pub start_sample: u64,
+    pub end_sample: u64,
+    pub text: String,
+    pub event_id: u64,
+    pub host_time_ns: u64,
+}
+
+/// Result of command→edge / command→reply measurement for the drawer.
+#[derive(Clone, Debug, Serialize)]
+pub struct SerialCommandMeasure {
+    pub command: String,
+    pub port: String,
+    pub command_sample: u64,
+    pub edge_sample: Option<u64>,
+    pub edge_delta_samples: Option<u64>,
+    pub edge_delta_seconds: Option<f64>,
+    pub reply_text: Option<String>,
+    pub reply_sample: Option<u64>,
+    pub reply_delta_samples: Option<u64>,
+    pub reply_delta_seconds: Option<f64>,
+}
+
+/// Host serial state owned by one capture session.
+pub(crate) struct SessionSerial {
+    pub selected_ports: Vec<String>,
+    pub mode: MonitorMode,
+    pub events: Vec<SerialEvent>,
+    pub capture_origin_ns: Option<u64>,
+    pub next_id: u64,
+    pub idle_gap_ns: u64,
+    /// Injector used for demos/tests; platform backend for live monitoring.
+    pub injector: InjectorBackend,
+    pub backend: Box<dyn SerialBackend>,
+    pub use_injector: bool,
+}
+
+impl SessionSerial {
+    pub fn new() -> Self {
+        Self {
+            selected_ports: Vec::new(),
+            mode: MonitorMode::Injector,
+            events: Vec::new(),
+            capture_origin_ns: None,
+            next_id: 1,
+            idle_gap_ns: DEFAULT_IDLE_GAP_NS,
+            injector: InjectorBackend::new(),
+            backend: active_backend(),
+            use_injector: true,
+        }
+    }
+
+    pub fn clear_events(&mut self) {
+        self.events.clear();
+        self.next_id = 1;
+    }
+
+    pub fn arm_origin(&mut self, origin_ns: u64) {
+        self.capture_origin_ns = Some(origin_ns);
+    }
+
+    pub fn append(&mut self, mut event: SerialEvent) {
+        if event.id == 0 {
+            event.id = self.next_id;
+            self.next_id = self.next_id.saturating_add(1);
+        } else {
+            self.next_id = self.next_id.max(event.id.saturating_add(1));
+        }
+        self.events.push(event);
+    }
+
+    pub fn to_store(&self) -> Option<SerialLogData> {
+        if self.events.is_empty() && self.selected_ports.is_empty() {
+            return None;
+        }
+        Some(SerialLogData {
+            selected_ports: self.selected_ports.clone(),
+            mode: self.mode,
+            capture_origin_ns: self.capture_origin_ns,
+            events: self.events.clone(),
+        })
+    }
+
+    pub fn from_store(&mut self, data: Option<SerialLogData>) {
+        self.clear_events();
+        let Some(data) = data else {
+            return;
+        };
+        self.selected_ports = data.selected_ports;
+        self.mode = data.mode;
+        self.capture_origin_ns = data.capture_origin_ns;
+        self.events = data.events;
+        self.next_id = self
+            .events
+            .iter()
+            .map(|event| event.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+    }
+
+    pub fn baud_note(&self) -> Option<String> {
+        self.events
+            .iter()
+            .rev()
+            .find(|event| event.direction == SerialDirection::Control)
+            .map(|event| event.text())
+    }
+
+    pub fn bursts(&self, sample_rate_hz: u64) -> Vec<SerialBurst> {
+        let mut bursts = group_bursts(&self.events, self.idle_gap_ns);
+        assign_samples(&mut bursts, self.capture_origin_ns, sample_rate_hz);
+        bursts
+    }
+
+    pub fn lane_rows(&self, sample_rate_hz: u64, record_len: u64) -> Vec<SerialLaneRow> {
+        let bursts = self.bursts(sample_rate_hz);
+        let mut rows = Vec::new();
+        for burst in bursts {
+            if burst.direction == SerialDirection::Control {
+                continue;
+            }
+            let Some(start) = burst.start_sample else {
+                continue;
+            };
+            if record_len == 0 || !logicview_serial::sample_in_record(start, record_len) {
+                continue;
+            }
+            let end = burst
+                .annotation_end_sample()
+                .unwrap_or(start.saturating_add(1))
+                .min(record_len);
+            if end <= start {
+                continue;
+            }
+            rows.push(SerialLaneRow {
+                port: burst.port.clone(),
+                direction: burst.direction.as_str().into(),
+                start_sample: start,
+                end_sample: end,
+                text: burst.text(),
+                event_id: burst.start_event_id,
+                host_time_ns: burst.start_host_time_ns,
+            });
+        }
+        rows
+    }
+}
+
+impl Default for SessionSerial {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Host clock nanoseconds used when arming a record.
+pub(crate) fn host_now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+impl Engine {
+    /// Lists serial ports from the active backend (plus the injector demo port).
+    pub async fn list_serial_ports(&self) -> Vec<SerialPortInfo> {
+        let state = self.shared.state.lock().await;
+        let slot = &state.slots[state.active];
+        let mut ports = if slot.serial.use_injector {
+            slot.serial.injector.list_ports()
+        } else {
+            slot.serial.backend.list_ports()
+        };
+        // Always expose the injector demo port so UI/tests need no hardware.
+        for port in InjectorBackend::new().list_ports() {
+            if !ports.iter().any(|known| known.id == port.id) {
+                ports.push(port);
+            }
+        }
+        ports
+    }
+
+    /// Reports backend capabilities and the session's serial selection.
+    pub async fn serial_status(&self, id: Option<&str>) -> Result<SerialStatus, EngineError> {
+        let state = self.shared.state.lock().await;
+        let id = self.resolve(&state, id)?;
+        let slot = state.slot(&id)?;
+        Ok(serial_status_of(slot))
+    }
+
+    /// Selects ports and monitor mode for the next armed capture.
+    pub async fn configure_serial(
+        &self,
+        id: Option<&str>,
+        ports: Vec<String>,
+        mode: MonitorMode,
+    ) -> Result<SerialStatus, EngineError> {
+        let mut state = self.shared.state.lock().await;
+        let id = self.resolve(&state, id)?;
+        let slot = state.slot_mut(&id)?;
+        if slot.session.phase.is_active() {
+            return Err(logicview_capture::CaptureError::Busy.into());
+        }
+        slot.serial.selected_ports = ports;
+        slot.serial.mode = mode;
+        slot.serial.use_injector = mode == MonitorMode::Injector
+            || slot
+                .serial
+                .selected_ports
+                .iter()
+                .any(|port| port == "demo-serial");
+        Ok(serial_status_of(slot))
+    }
+
+    /// Clears the session serial event log.
+    pub async fn clear_serial(&self, id: Option<&str>) -> Result<SerialStatus, EngineError> {
+        let mut state = self.shared.state.lock().await;
+        let id = self.resolve(&state, id)?;
+        let slot = state.slot_mut(&id)?;
+        slot.serial.clear_events();
+        Ok(serial_status_of(slot))
+    }
+
+    /// Injects a demo/test serial event into the session log.
+    pub async fn inject_serial_event(
+        &self,
+        id: Option<&str>,
+        port: &str,
+        direction: SerialDirection,
+        host_time_ns: u64,
+        payload: SerialPayload,
+    ) -> Result<SerialEvent, EngineError> {
+        let mut state = self.shared.state.lock().await;
+        let id = self.resolve(&state, id)?;
+        let slot = state.slot_mut(&id)?;
+        if !slot.serial.selected_ports.iter().any(|selected| selected == port) {
+            slot.serial.selected_ports.push(port.to_string());
+        }
+        slot.serial.use_injector = true;
+        slot.serial.mode = MonitorMode::Injector;
+        let event = SerialEvent {
+            id: 0,
+            port: port.to_string(),
+            direction,
+            host_time_ns,
+            payload,
+        };
+        slot.serial.append(event.clone());
+        let stored = slot.serial.events.last().cloned().ok_or_else(|| {
+            EngineError::Device("failed to append serial event".into())
+        })?;
+        Ok(stored)
+    }
+
+    /// Sets the capture origin explicitly (tests and injector demos).
+    pub async fn set_serial_capture_origin(
+        &self,
+        id: Option<&str>,
+        origin_ns: u64,
+    ) -> Result<(), EngineError> {
+        let mut state = self.shared.state.lock().await;
+        let id = self.resolve(&state, id)?;
+        let slot = state.slot_mut(&id)?;
+        slot.serial.arm_origin(origin_ns);
+        Ok(())
+    }
+
+    /// Reads raw serial events with annotation-style filters.
+    pub async fn read_serial_events(
+        &self,
+        id: Option<&str>,
+        port: Option<&str>,
+        direction: Option<SerialDirection>,
+        start: Option<u64>,
+        end: Option<u64>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<SerialEvent>, EngineError> {
+        let state = self.shared.state.lock().await;
+        let id = self.resolve(&state, id)?;
+        let slot = state.slot(&id)?;
+        let rate = slot.session.config.sample_rate_hz.max(1);
+        let origin = slot.serial.capture_origin_ns;
+        let limit = limit.clamp(1, 5000);
+        let mut matched = Vec::new();
+        for event in &slot.serial.events {
+            if port.is_some_and(|want| event.port != want) {
+                continue;
+            }
+            if direction.is_some_and(|want| event.direction != want) {
+                continue;
+            }
+            if let Some(origin) = origin {
+                if let Some(sample) =
+                    logicview_serial::host_time_to_sample(event.host_time_ns, origin, rate)
+                {
+                    if start.is_some_and(|bound| sample < bound) {
+                        continue;
+                    }
+                    if end.is_some_and(|bound| sample >= bound) {
+                        continue;
+                    }
+                } else if start.is_some() || end.is_some() {
+                    // Outside the record on the sample axis: keep only when no
+                    // sample window was requested.
+                    continue;
+                }
+            } else if start.is_some() || end.is_some() {
+                continue;
+            }
+            matched.push(event.clone());
+        }
+        Ok(matched.into_iter().skip(offset).take(limit).collect())
+    }
+
+    /// Annotation-style lane rows for waveform drawing.
+    pub async fn serial_lane_rows(
+        &self,
+        id: Option<&str>,
+    ) -> Result<Vec<SerialLaneRow>, EngineError> {
+        let state = self.shared.state.lock().await;
+        let id = self.resolve(&state, id)?;
+        let slot = state.slot(&id)?;
+        let rate = slot.session.config.sample_rate_hz.max(1);
+        let len = slot.session.store.len();
+        Ok(slot.serial.lane_rows(rate, len))
+    }
+
+    /// Measures a selected sent burst against the next edge and next reply.
+    pub async fn measure_serial_command(
+        &self,
+        id: Option<&str>,
+        event_id: u64,
+        channel: usize,
+        rising: bool,
+    ) -> Result<SerialCommandMeasure, EngineError> {
+        let state = self.shared.state.lock().await;
+        let id = self.resolve(&state, id)?;
+        let slot = state.slot(&id)?;
+        let rate = slot.session.config.sample_rate_hz.max(1);
+        let bursts = slot.serial.bursts(rate);
+        let sent = bursts
+            .iter()
+            .find(|burst| {
+                burst.direction == SerialDirection::Sent
+                    && (burst.start_event_id == event_id || burst.end_event_id == event_id)
+            })
+            .ok_or_else(|| EngineError::Device("sent burst not found".into()))?;
+        let edge_sample = {
+            let bytes = slot.session.store.channel_bytes(channel)?;
+            let len = slot.session.store.len();
+            let from = sent.start_sample.unwrap_or(0);
+            find_edge(bytes, len, from, rising)
+        };
+        let edge = command_to_edge(sent, edge_sample, rate);
+        let reply = next_reply(sent, &bursts).and_then(|burst| command_to_reply(sent, burst, rate));
+        Ok(SerialCommandMeasure {
+            command: edge.command,
+            port: sent.port.clone(),
+            command_sample: edge.command_sample,
+            edge_sample: edge_sample,
+            edge_delta_samples: edge_sample.map(|_| edge.delta_samples),
+            edge_delta_seconds: edge_sample.map(|_| edge.delta_seconds),
+            reply_text: reply.as_ref().map(|item| item.reply.clone()),
+            reply_sample: reply.as_ref().map(|item| item.reply_sample),
+            reply_delta_samples: reply.as_ref().map(|item| item.delta_samples),
+            reply_delta_seconds: reply.as_ref().map(|item| item.delta_seconds),
+        })
+    }
+
+    /// Search lines = bursts ending at newline.
+    pub async fn serial_search_lines(
+        &self,
+        id: Option<&str>,
+    ) -> Result<Vec<SerialLaneRow>, EngineError> {
+        let state = self.shared.state.lock().await;
+        let id = self.resolve(&state, id)?;
+        let slot = state.slot(&id)?;
+        let rate = slot.session.config.sample_rate_hz.max(1);
+        let len = slot.session.store.len();
+        let mut bursts = slot.serial.bursts(rate);
+        let lines: Vec<SerialBurst> = search_lines(&bursts)
+            .into_iter()
+            .cloned()
+            .collect();
+        let _ = &mut bursts;
+        let mut rows = Vec::new();
+        for burst in lines {
+            let Some(start) = burst.start_sample else {
+                continue;
+            };
+            if !logicview_serial::sample_in_record(start, len) {
+                continue;
+            }
+            let end = burst
+                .annotation_end_sample()
+                .unwrap_or(start.saturating_add(1))
+                .min(len);
+            let text = burst.text();
+            rows.push(SerialLaneRow {
+                port: burst.port,
+                direction: burst.direction.as_str().into(),
+                start_sample: start,
+                end_sample: end,
+                text,
+                event_id: burst.start_event_id,
+                host_time_ns: burst.start_host_time_ns,
+            });
+        }
+        Ok(rows)
+    }
+}
+
+pub(crate) fn serial_status_of(slot: &Slot) -> SerialStatus {
+    let caps = if slot.serial.use_injector {
+        slot.serial.injector.capabilities()
+    } else {
+        slot.serial.backend.capabilities()
+    };
+    let message = if slot.serial.mode == MonitorMode::Passive && !caps.passive_available {
+        caps.passive_message.clone()
+    } else if slot.serial.mode == MonitorMode::VirtualPort {
+        "Virtual-port mode is explicit: point the other app at the virtual port. This is not passive sniff.".into()
+    } else if slot.serial.mode == MonitorMode::Injector {
+        "Injector / demo mode: events come from the in-process source.".into()
+    } else {
+        String::new()
+    };
+    SerialStatus {
+        backend: if slot.serial.use_injector {
+            "injector".into()
+        } else {
+            slot.serial.backend.name().into()
+        },
+        capabilities: caps,
+        mode: slot.serial.mode,
+        selected_ports: slot.serial.selected_ports.clone(),
+        running: if slot.serial.use_injector {
+            slot.serial.injector.is_running()
+        } else {
+            slot.serial.backend.is_running()
+        },
+        capture_origin_ns: slot.serial.capture_origin_ns,
+        event_count: slot.serial.events.len(),
+        baud_note: slot.serial.baud_note(),
+        message,
+    }
+}
+
+pub(crate) fn arm_serial_for_capture(slot: &mut Slot, origin_ns: Option<u64>) {
+    let origin = origin_ns.unwrap_or_else(host_now_ns);
+    slot.serial.arm_origin(origin);
+    if slot.serial.selected_ports.is_empty() {
+        return;
+    }
+    let ports = slot.serial.selected_ports.clone();
+    let mode = slot.serial.mode;
+    if slot.serial.use_injector || mode == MonitorMode::Injector {
+        ensure_injector_ports(&mut slot.serial.injector, &ports);
+        let _ = slot.serial.injector.start(&ports, MonitorMode::Injector);
+        slot.serial.use_injector = true;
+        return;
+    }
+    match slot.serial.backend.start(&ports, mode) {
+        Ok(()) => {}
+        Err(SerialError::PassiveUnavailable) | Err(SerialError::Message(_)) => {
+            // Keep messaging in serial_status; injector still accepts demo traffic.
+            ensure_injector_ports(&mut slot.serial.injector, &ports);
+            let _ = slot.serial.injector.start(&ports, MonitorMode::Injector);
+            slot.serial.use_injector = true;
+        }
+        Err(_) => {}
+    }
+}
+
+fn ensure_injector_ports(injector: &mut InjectorBackend, ports: &[String]) {
+    for port in ports {
+        injector.add_port(port.clone(), false);
+    }
+}
+
+/// Maps serial lane rows into the annotation table shape for CSV/MCP reuse.
+#[allow(dead_code)]
+pub(crate) fn serial_as_annotations(rows: &[SerialLaneRow]) -> Vec<AnnotationRow> {
+    rows.iter()
+        .map(|row| {
+            let mut fields = std::collections::BTreeMap::new();
+            fields.insert("port".into(), row.port.clone());
+            fields.insert("direction".into(), row.direction.clone());
+            AnnotationRow {
+                decoder: format!("serial:{}:{}", row.port, row.direction),
+                protocol: "serial_host".into(),
+                start_sample: row.start_sample,
+                end_sample: row.end_sample,
+                class: row.direction.clone(),
+                text: row.text.clone(),
+                texts: Vec::new(),
+                fields,
+            }
+        })
+        .collect()
+}
