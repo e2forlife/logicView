@@ -1231,16 +1231,21 @@ async fn serial_injector_lanes_measure_and_lvcap_round_trip() {
         .read_serial_events(None, Some("demo-serial"), None, None, None, 0, 50)
         .await
         .unwrap();
-    assert_eq!(events.len(), 4);
+    // Injected fixture events plus optional demo-run seed traffic.
+    assert!(events.len() >= 4);
 
+    let cmd_id = lanes
+        .iter()
+        .find(|row| row.direction == "sent" && row.text.contains("CMD"))
+        .map(|row| row.event_id)
+        .expect("CMD lane");
     let measure = engine
-        .measure_serial_command(None, 2, 0, true)
+        .measure_serial_command(None, cmd_id, 0, true)
         .await
         .unwrap();
     assert!(measure.command.contains("CMD"));
-    assert_eq!(measure.command_sample, 1000);
     assert!(measure.reply_text.as_ref().is_some_and(|text| text.contains("ACK")));
-    assert_eq!(measure.reply_delta_samples, Some(500));
+    assert!(measure.reply_delta_samples.is_some());
 
     let dir = std::env::temp_dir().join(format!("lvcap-serial-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1411,4 +1416,41 @@ async fn list_serial_ports_keeps_demo_and_platform_ports() {
     // that is /dev nodes or a placeholder, never an empty merge that drops them
     // when use_injector is true.
     assert!(!ports.is_empty());
+}
+
+#[tokio::test]
+async fn demo_serial_run_seeds_visible_traffic() {
+    use logicview_serial::MonitorMode;
+
+    let engine = Engine::new();
+    engine
+        .configure_serial(None, vec!["demo-serial".into()], MonitorMode::Injector)
+        .await
+        .unwrap();
+    engine
+        .configure(
+            None,
+            SessionConfig {
+                sample_rate_hz: 1_000_000,
+                duration_ms: 2,
+                ..SessionConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+    let _ = engine.start(None, StartMode::Normal).await.unwrap();
+    let status = engine
+        .wait_until_settled("ses-1", Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(status.phase, "stopped");
+    let lanes = engine.serial_lane_rows(None).await.unwrap();
+    assert!(
+        lanes.iter().any(|row| row.direction == "sent" && row.text.contains("CMD")),
+        "demo Run should seed TX on the waveform, got {lanes:?}"
+    );
+    assert!(
+        lanes.iter().any(|row| row.direction == "received" && row.text.contains("ACK")),
+        "demo Run should seed RX on the waveform, got {lanes:?}"
+    );
 }

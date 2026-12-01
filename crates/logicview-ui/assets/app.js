@@ -3415,8 +3415,19 @@ function serialPanelHtml() {
   const mode = state.serialMode || "injector";
   const baud = status.baud_note ? escapeHtml(status.baud_note) : "No control events yet";
   const message = status.message ? `<p class="hint">${escapeHtml(status.message)}</p>` : "";
-  const passiveNote = status.capabilities && !status.capabilities.passive_available
-    ? `<p class="hint">${escapeHtml(status.capabilities.passive_message || "Passive sniff unavailable.")}</p>`
+  const passiveUnavailable = status.capabilities && !status.capabilities.passive_available;
+  const passiveNote = passiveUnavailable
+    ? `<p class="hint">${escapeHtml(status.capabilities.passive_message || "Passive sniff unavailable — use Bridge mode.")}</p>`
+    : "";
+  const bridge = status.bridge_endpoint
+    ? `<p class="hint"><strong>Bridge TCP:</strong> tcp://${escapeHtml(status.bridge_endpoint)} — point the other app here (not passive sniff).</p>`
+    : (mode === "virtual_port"
+      ? `<p class="hint">Bridge mode opens the COM on Run. Close other exclusive users first, then connect your app to the TCP endpoint shown after arming.</p>`
+      : "");
+  const emptyLanes = !(state.serialLanes || []).length && selectedSerialPorts().length
+    && mode === "passive" && passiveUnavailable;
+  const emptyWarn = emptyLanes
+    ? `<p class="hint">Passive spy needs a signed filter driver. Switch mode to Bridge to capture traffic on the waveform.</p>`
     : "";
   const list = ports.map((port) => {
     const checked = state.serialSelected.has(port.id) ? " checked" : "";
@@ -3427,14 +3438,16 @@ function serialPanelHtml() {
     ? `<p class="hint">Command ${escapeHtml(measure.command)} → edge ${measure.edge_delta_samples != null ? measure.edge_delta_samples + " samples / " + Number(measure.edge_delta_seconds).toExponential(3) + " s" : "n/a"}; reply ${measure.reply_text ? escapeHtml(measure.reply_text) + " @ " + measure.reply_delta_samples + " samples" : "n/a"}</p>`
     : `<p class="hint">Select a sent burst, then measure command→edge on the chosen logic channel. Cursor pairs still measure the same span.</p>`;
   return `<h3>Serial (host)</h3>
-    <p class="hint">Records host COM/USB-serial traffic another program owns. Not the UART pin decoder. Sniff time is when the host finished the request; USB-serial latency is often a fraction of a ms to a few ms.</p>
+    <p class="hint">Host COM capture aligned to the logic time axis. Not the UART pin decoder. Eltima-style passive spy needs a signed filter driver; Bridge mode works today.</p>
     ${passiveNote}
+    ${bridge}
+    ${emptyWarn}
     ${message}
     <label class="field">Mode
       <select id="serial-mode">
         <option value="injector"${mode === "injector" ? " selected" : ""}>Injector / demo</option>
-        <option value="passive"${mode === "passive" ? " selected" : ""}>Passive sniff</option>
-        <option value="virtual_port"${mode === "virtual_port" ? " selected" : ""}>Virtual port (explicit, not passive)</option>
+        <option value="virtual_port"${mode === "virtual_port" ? " selected" : ""}>Bridge (opens COM — not passive)</option>
+        <option value="passive"${mode === "passive" ? " selected" : ""}>Passive sniff (needs filter driver)</option>
       </select>
     </label>
     <div id="serial-port-list">${list}</div>

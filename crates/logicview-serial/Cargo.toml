@@ -10,9 +10,8 @@ description = "Passive host serial-port monitoring backends for LogicView"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-
-# Windows COM discovery via SetupAPI (serialport); listing does not open ports.
-[target.'cfg(windows)'.dependencies]
+# SetupAPI COM discovery (Windows) + Bridge mode open/read on Windows/Linux.
+# Listing itself does not open ports; Bridge/virtual-port mode opens explicitly.
 serialport = { version = "4.7", default-features = false }
 
 [lints]

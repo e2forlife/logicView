@@ -8,7 +8,7 @@ use logicview_analysis::find_edge;
 use logicview_serial::{
     active_backend, assign_samples, command_to_edge, command_to_reply, event_matches_pattern,
     group_bursts, next_reply, search_lines, BackendCapabilities, InjectorBackend, MonitorMode,
-    SerialBackend, SerialBurst, SerialDirection, SerialError, SerialEvent, SerialPayload,
+    SerialBackend, SerialBurst, SerialDirection, SerialEvent, SerialPayload,
     SerialPortInfo, DEFAULT_IDLE_GAP_NS,
 };
 use logicview_store::SerialLogData;
@@ -46,6 +46,9 @@ pub struct SerialStatus {
     pub baud_note: Option<String>,
     pub message: String,
     pub trigger: SerialTrigger,
+    /// Local TCP endpoint for Bridge mode (`127.0.0.1:port`), when active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_endpoint: Option<String>,
 }
 
 /// Annotation-style lane row for sent/received bursts.
@@ -298,9 +301,17 @@ impl Engine {
         if slot.session.phase.is_active() {
             return Err(logicview_capture::CaptureError::Busy.into());
         }
+        let demo_only = !ports.is_empty() && ports.iter().all(|port| port == "demo-serial");
+        let mode = if demo_only {
+            MonitorMode::Injector
+        } else if mode == MonitorMode::Injector && ports.iter().any(|port| port != "demo-serial") {
+            // Real ports default to Bridge so Run captures traffic.
+            MonitorMode::VirtualPort
+        } else {
+            mode
+        };
         slot.serial.mode = mode;
-        slot.serial.use_injector = mode == MonitorMode::Injector
-            || ports.iter().any(|port| port == "demo-serial");
+        slot.serial.use_injector = mode == MonitorMode::Injector || demo_only;
         slot.devices.retain(|device| device.kind != "serial");
         for port in &ports {
             let name = known
@@ -546,14 +557,28 @@ pub(crate) fn serial_status_of(slot: &Slot) -> SerialStatus {
     } else {
         slot.serial.backend.capabilities()
     };
-    let message = if slot.serial.mode == MonitorMode::Passive && !caps.passive_available {
+    let mut message = if slot.serial.mode == MonitorMode::Passive && !caps.passive_available {
         caps.passive_message.clone()
     } else if slot.serial.mode == MonitorMode::VirtualPort {
-        "Virtual-port mode is explicit: point the other app at the virtual port. This is not passive sniff.".into()
+        "Bridge mode (explicit, not passive sniff): LogicView opens the COM/TTY and forwards to a local TCP endpoint for the other app.".into()
     } else if slot.serial.mode == MonitorMode::Injector {
         "Injector / demo mode: events come from the in-process source.".into()
     } else {
         String::new()
+    };
+    if let Some(endpoint) = slot.serial.backend.bridge_endpoint() {
+        message = format!(
+            "{message} Other app → tcp://{endpoint}. Close other exclusive users of the port first."
+        );
+    }
+    let bridge_endpoint = slot.serial.backend.bridge_endpoint();
+    let backend_note = slot.serial.backend.status_message();
+    let message = if message.is_empty() {
+        backend_note.unwrap_or_default()
+    } else if let Some(note) = backend_note {
+        format!("{message} {note}")
+    } else {
+        message
     };
     SerialStatus {
         backend: if slot.serial.use_injector {
@@ -574,6 +599,7 @@ pub(crate) fn serial_status_of(slot: &Slot) -> SerialStatus {
         baud_note: slot.serial.baud_note(),
         message,
         trigger: slot.serial.trigger.clone(),
+        bridge_endpoint,
     }
 }
 
@@ -656,23 +682,52 @@ pub(crate) fn arm_serial_for_capture(slot: &mut Slot, origin_ns: Option<u64>) {
         return;
     }
     let ports = slot.serial.selected_ports.clone();
-    let mode = slot.serial.mode;
-    if slot.serial.use_injector || mode == MonitorMode::Injector {
+    let demo_only = ports.iter().all(|port| port == "demo-serial");
+    let mode = if demo_only {
+        MonitorMode::Injector
+    } else if slot.serial.mode == MonitorMode::Injector {
+        // Real COM selected under injector — use Bridge so capture is not empty.
+        MonitorMode::VirtualPort
+    } else {
+        slot.serial.mode
+    };
+    slot.serial.mode = mode;
+    if demo_only || mode == MonitorMode::Injector {
         ensure_injector_ports(&mut slot.serial.injector, &ports);
         let _ = slot.serial.injector.start(&ports, MonitorMode::Injector);
         slot.serial.use_injector = true;
+        seed_demo_serial_traffic(&mut slot.serial.injector, &ports, origin);
         return;
     }
+    // Bridge / virtual-port (or passive→bridge fallback inside the backend).
+    slot.serial.use_injector = false;
+    let _ = slot.serial.backend.stop();
     match slot.serial.backend.start(&ports, mode) {
-        Ok(()) => {}
-        Err(SerialError::PassiveUnavailable) | Err(SerialError::Message(_)) => {
-            // Keep messaging in serial_status; injector still accepts demo traffic.
-            ensure_injector_ports(&mut slot.serial.injector, &ports);
-            let _ = slot.serial.injector.start(&ports, MonitorMode::Injector);
-            slot.serial.use_injector = true;
+        Ok(()) => {
+            slot.serial.mode = if slot.serial.backend.bridge_endpoint().is_some() {
+                MonitorMode::VirtualPort
+            } else {
+                mode
+            };
         }
-        Err(_) => {}
+        Err(err) => {
+            // Do not silently fall back to an empty injector for real COM ports.
+            tracing::warn!("serial arm failed: {err}");
+        }
     }
+}
+
+fn seed_demo_serial_traffic(injector: &mut InjectorBackend, ports: &[String], origin: u64) {
+    if !ports.iter().any(|port| port == "demo-serial") {
+        return;
+    }
+    injector.inject_control("demo-serial", origin, "baud 115200 8N1 (demo run)");
+    injector.inject_sent("demo-serial", origin.saturating_add(1_000_000), b"CMD\n");
+    injector.inject_received(
+        "demo-serial",
+        origin.saturating_add(1_500_000),
+        b"ACK\n",
+    );
 }
 
 fn ensure_injector_ports(injector: &mut InjectorBackend, ports: &[String]) {

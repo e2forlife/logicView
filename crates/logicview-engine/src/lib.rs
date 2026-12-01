@@ -565,6 +565,14 @@ impl Engine {
             super_speed: false,
         });
         sync_serial_ports_from_devices(slot);
+        if port != "demo-serial" {
+            // Real COM/TTY: Bridge is the working capture path without a filter driver.
+            slot.serial.mode = logicview_serial::MonitorMode::VirtualPort;
+            slot.serial.use_injector = false;
+        } else {
+            slot.serial.mode = logicview_serial::MonitorMode::Injector;
+            slot.serial.use_injector = true;
+        }
         Ok(slot.status(true))
     }
 

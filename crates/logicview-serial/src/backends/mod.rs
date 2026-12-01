@@ -1,9 +1,11 @@
-//! Platform backends for passive sniff, virtual-port, and injector modes.
+//! Platform backends for passive sniff, virtual-port/bridge, and injector modes.
 
+mod bridge;
 mod injector;
 mod linux;
 mod windows;
 
+pub use bridge::PortBridge;
 pub use injector::InjectorBackend;
 pub use linux::LinuxBackend;
 pub use windows::{com_sort_key, describe_com_port, WindowsBackend};
@@ -63,6 +65,14 @@ pub trait SerialBackend: Send {
     fn stop(&mut self) -> Result<(), SerialError>;
     fn poll(&mut self) -> Vec<SerialEvent>;
     fn is_running(&self) -> bool;
+    /// Local TCP endpoint for Bridge / virtual-port mode, when running.
+    fn bridge_endpoint(&self) -> Option<String> {
+        None
+    }
+    /// Latest backend warning (e.g. passive→bridge fallback).
+    fn status_message(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Stable name of the compile-time default backend for UI messaging.

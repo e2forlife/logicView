@@ -1,27 +1,40 @@
-//! Linux serial observe hooks.
+//! Linux serial observe hooks and Bridge / virtual-port capture.
 //!
 //! Passive sniff must not reopen the real TTY exclusively and must not perform
-//! a second read that consumes the owner’s queue. Future work can observe the
-//! holding process or use usbmon for USB-serial. A PTY forwarder is offered only
-//! as an **explicit** virtual-port mode when the user points the other app at a
-//! virtual port — that path is not “passive sniff”.
+//! a second read that consumes the owner’s queue. Until observe/usbmon lands,
+//! **Bridge mode** opens the TTY explicitly and forwards over a local TCP
+//! endpoint — that is not “passive sniff”.
 
+use super::bridge::PortBridge;
 use super::{MonitorMode, SerialBackend, SerialPortInfo};
 use crate::{BackendCapabilities, SerialError, SerialEvent};
 use std::fs;
 use std::path::Path;
 
-/// Linux backend with discoverable ports and stubbed observe/usbmon/PTY hooks.
-#[derive(Debug, Default)]
+/// Linux backend with discoverable ports, Bridge capture, and stubbed observe hooks.
+#[derive(Default)]
 pub struct LinuxBackend {
     selected: Vec<String>,
     mode: MonitorMode,
     running: bool,
+    baud: u32,
+    bridge: Option<PortBridge>,
+    bridge_endpoint: Option<String>,
+    last_error: Option<String>,
 }
 
 impl LinuxBackend {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            baud: 115_200,
+            ..Self::default()
+        }
+    }
+
+    pub fn set_baud(&mut self, baud: u32) {
+        if baud > 0 {
+            self.baud = baud;
+        }
     }
 
     fn discover() -> Vec<SerialPortInfo> {
@@ -34,10 +47,33 @@ impl LinuxBackend {
                 id: "/dev/ttyUSB0".into(),
                 name: "ttyUSB0 (placeholder)".into(),
                 busy: false,
-                note: "No serial nodes found; placeholder for UI wiring".into(),
+                note: "No serial nodes found; placeholder for UI wiring. Bridge mode opens a real TTY when present.".into(),
             });
         }
         ports
+    }
+
+    fn start_bridge(&mut self, ports: &[String]) -> Result<(), SerialError> {
+        self.stop_bridge();
+        match PortBridge::start(ports, self.baud) {
+            Ok(bridge) => {
+                self.bridge_endpoint = bridge.listen_addr().map(str::to_string);
+                self.bridge = Some(bridge);
+                self.last_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    fn stop_bridge(&mut self) {
+        if let Some(mut bridge) = self.bridge.take() {
+            bridge.stop();
+        }
+        self.bridge_endpoint = None;
     }
 }
 
@@ -60,9 +96,9 @@ fn push_glob(ports: &mut Vec<SerialPortInfo>, dir: &str, prefix: &str) {
             name: text.to_string(),
             busy,
             note: if busy {
-                "Appears held by another process; observe/usbmon hooks are stubbed"
+                "Appears held by another process. Bridge mode opens the TTY explicitly (not passive sniff)."
             } else {
-                "Passive observe/usbmon hooks are stubbed in this build"
+                "Use Bridge mode to capture (opens TTY + local TCP). Passive observe/usbmon is stubbed."
             }
             .into(),
         });
@@ -71,9 +107,6 @@ fn push_glob(ports: &mut Vec<SerialPortInfo>, dir: &str, prefix: &str) {
 }
 
 fn path_looks_busy(path: &Path) -> bool {
-    // Best-effort: if we cannot open O_RDWR|O_NONBLOCK|O_NOCTTY without
-    // exclusive intent we still must not claim the port. Presence of a
-    // holder is left to future /proc scanning; default false keeps demos calm.
     let _ = path;
     false
 }
@@ -86,11 +119,10 @@ impl SerialBackend for LinuxBackend {
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities {
             name: "linux".into(),
-            // Observe/usbmon land later; architecture and messaging are ready.
             passive_available: false,
             virtual_port_available: true,
             injector_available: true,
-            passive_message: "Passive sniff (process observe / usbmon) is not enabled in this build. Use the injector for demos, or explicit virtual-port mode when the other app opens a PTY you create — that is not passive sniff.".into(),
+            passive_message: "Passive sniff (process observe / usbmon) is not enabled in this build. Use Bridge mode: LogicView opens the TTY and your other app connects to the local TCP endpoint — that is not passive sniff. The injector remains available for demos.".into(),
         }
     }
 
@@ -99,31 +131,56 @@ impl SerialBackend for LinuxBackend {
     }
 
     fn start(&mut self, ports: &[String], mode: MonitorMode) -> Result<(), SerialError> {
+        self.selected = ports.to_vec();
+        self.mode = mode;
         match mode {
             MonitorMode::Injector => {
-                self.selected = ports.to_vec();
-                self.mode = mode;
+                self.stop_bridge();
                 self.running = true;
                 Ok(())
             }
-            MonitorMode::VirtualPort => Err(SerialError::msg(
-                "virtual-port (PTY forwarder) mode is explicit and not passive sniff; PTY creation is stubbed in this build",
-            )),
-            MonitorMode::Passive => Err(SerialError::PassiveUnavailable),
+            MonitorMode::VirtualPort => {
+                self.start_bridge(ports)?;
+                self.running = true;
+                Ok(())
+            }
+            MonitorMode::Passive => {
+                // No observe/usbmon yet — Bridge is the working capture path.
+                self.start_bridge(ports)?;
+                self.mode = MonitorMode::VirtualPort;
+                self.running = true;
+                self.last_error = Some(
+                    "Passive sniff unavailable; started Bridge mode instead (opens the TTY, not spy)."
+                        .into(),
+                );
+                Ok(())
+            }
         }
     }
 
     fn stop(&mut self) -> Result<(), SerialError> {
         self.running = false;
         self.selected.clear();
+        self.stop_bridge();
         Ok(())
     }
 
     fn poll(&mut self) -> Vec<SerialEvent> {
-        Vec::new()
+        self.bridge
+            .as_mut()
+            .map(PortBridge::poll)
+            .unwrap_or_default()
     }
 
     fn is_running(&self) -> bool {
         self.running
+    }
+
+    fn bridge_endpoint(&self) -> Option<String> {
+        self.bridge_endpoint.clone()
+    }
+
+    fn status_message(&self) -> Option<String> {
+        self.last_error.clone()
     }
 }

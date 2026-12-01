@@ -166,6 +166,7 @@ async fn apply_header(
     if slot.session.generation() != generation {
         return;
     }
+    slot.serial.ingest_polled();
     slot.session.on_header(header);
     let phase = slot.session.phase.as_str().to_string();
     let sample_count = slot.session.store.len();
@@ -191,6 +192,7 @@ async fn apply_samples(
     if slot.session.generation() != generation {
         return Ok(());
     }
+    slot.serial.ingest_polled();
     slot.session
         .on_samples(chunk, &[], samples)
         .map_err(|err| err.to_string())?;

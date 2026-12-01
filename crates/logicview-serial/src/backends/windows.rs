@@ -1,21 +1,17 @@
-//! Windows serial filter-driver hook and COM-port discovery.
+//! Windows serial filter-driver hook, COM-port discovery, and Bridge capture.
 //!
 //! Port **listing** uses Windows COM enumeration (via the `serialport` crate's
-//! SetupAPI path) and never opens the port, so another program's handle is not
-//! stolen. A signed serial upper/lower filter (or equivalent) would publish the
-//! event stream defined here for passive sniff. This build does **not** ship an
-//! unsigned or bundled kernel driver, and must not claim Sysinternals PortMon
-//! works on 64-bit Windows. When no driver is present the UI still lists every
-//! COM Windows exposes and reports that passive sniff is unavailable separately.
+//! SetupAPI path) and never opens the port. **Bridge / virtual-port** mode
+//! opens the COM explicitly and forwards over a local TCP endpoint — that path
+//! captures traffic end-to-end and is **not** passive sniff. A signed serial
+//! filter would publish [`FilterDriverEvent`]s for true Eltima-style spy later.
 
+use super::bridge::PortBridge;
 use super::{MonitorMode, SerialBackend, SerialPortInfo};
 use crate::{BackendCapabilities, SerialDirection, SerialError, SerialEvent, SerialPayload};
 use serde::{Deserialize, Serialize};
 
 /// Event record a serial filter driver would produce for LogicView.
-///
-/// Drivers should emit these over the user-mode control channel; the engine
-/// maps them onto [`SerialEvent`] without opening the real COM port.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilterDriverEvent {
     pub port: String,
@@ -24,13 +20,17 @@ pub struct FilterDriverEvent {
     pub payload: SerialPayload,
 }
 
-/// Windows backend: real COM discovery plus filter-driver connection stub.
-#[derive(Debug, Default)]
+/// Windows backend: COM discovery, Bridge capture, filter-driver stub.
+#[derive(Default)]
 pub struct WindowsBackend {
     selected: Vec<String>,
     mode: MonitorMode,
     running: bool,
     driver_present: bool,
+    baud: u32,
+    bridge: Option<PortBridge>,
+    bridge_endpoint: Option<String>,
+    last_error: Option<String>,
 }
 
 impl WindowsBackend {
@@ -39,13 +39,30 @@ impl WindowsBackend {
             selected: Vec::new(),
             mode: MonitorMode::Passive,
             running: false,
-            // Detection of a signed LogicView serial filter is future work.
             driver_present: false,
+            baud: 115_200,
+            bridge: None,
+            bridge_endpoint: None,
+            last_error: None,
         }
     }
 
     pub fn set_driver_present(&mut self, present: bool) {
         self.driver_present = present;
+    }
+
+    pub fn set_baud(&mut self, baud: u32) {
+        if baud > 0 {
+            self.baud = baud;
+        }
+    }
+
+    pub fn bridge_endpoint(&self) -> Option<&str> {
+        self.bridge_endpoint.as_deref()
+    }
+
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
     }
 
     /// Converts a driver event into the session log shape.
@@ -59,9 +76,31 @@ impl WindowsBackend {
         }
     }
 
-    /// Discovers COM ports Windows exposes without opening them.
     pub fn discover() -> Vec<SerialPortInfo> {
         discover_host_ports()
+    }
+
+    fn start_bridge(&mut self, ports: &[String]) -> Result<(), SerialError> {
+        self.stop_bridge();
+        match PortBridge::start(ports, self.baud) {
+            Ok(bridge) => {
+                self.bridge_endpoint = bridge.listen_addr().map(str::to_string);
+                self.bridge = Some(bridge);
+                self.last_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    fn stop_bridge(&mut self) {
+        if let Some(mut bridge) = self.bridge.take() {
+            bridge.stop();
+        }
+        self.bridge_endpoint = None;
     }
 }
 
@@ -80,7 +119,7 @@ impl SerialBackend for WindowsBackend {
             passive_message: if passive {
                 "Signed serial filter driver detected.".into()
             } else {
-                "Passive sniff unavailable: no signed LogicView serial filter driver is installed. Sysinternals PortMon is not supported on 64-bit Windows. COM ports are still listed for selection and waveform lanes; use the injector for demos, or explicit virtual-port mode when the other app opens a virtual COM you create — that is not passive sniff.".into()
+                "Passive sniff (Eltima-style spy) needs a signed LogicView serial filter driver — this build does not ship one, and PortMon is not supported on 64-bit Windows. Use Bridge mode: LogicView opens the COM and your other app connects to the local TCP endpoint shown in status. That is explicit bridge capture, not passive sniff.".into()
             },
         }
     }
@@ -90,22 +129,32 @@ impl SerialBackend for WindowsBackend {
     }
 
     fn start(&mut self, ports: &[String], mode: MonitorMode) -> Result<(), SerialError> {
+        self.selected = ports.to_vec();
+        self.mode = mode;
         match mode {
             MonitorMode::Injector => {
-                self.selected = ports.to_vec();
-                self.mode = mode;
+                self.stop_bridge();
                 self.running = true;
                 Ok(())
             }
-            MonitorMode::VirtualPort => Err(SerialError::msg(
-                "virtual-port mode is explicit and not passive sniff; virtual COM pairing is stubbed in this build",
-            )),
+            MonitorMode::VirtualPort => {
+                self.start_bridge(ports)?;
+                self.running = true;
+                Ok(())
+            }
             MonitorMode::Passive => {
                 if !self.driver_present {
-                    return Err(SerialError::PassiveUnavailable);
+                    // Prefer working Bridge capture over empty passive lanes.
+                    self.start_bridge(ports)?;
+                    self.mode = MonitorMode::VirtualPort;
+                    self.running = true;
+                    self.last_error = Some(
+                        "Passive sniff unavailable; started Bridge mode instead (opens the COM, not spy)."
+                            .into(),
+                    );
+                    return Ok(());
                 }
-                self.selected = ports.to_vec();
-                self.mode = mode;
+                self.stop_bridge();
                 self.running = true;
                 Ok(())
             }
@@ -115,15 +164,27 @@ impl SerialBackend for WindowsBackend {
     fn stop(&mut self) -> Result<(), SerialError> {
         self.running = false;
         self.selected.clear();
+        self.stop_bridge();
         Ok(())
     }
 
     fn poll(&mut self) -> Vec<SerialEvent> {
-        Vec::new()
+        self.bridge
+            .as_mut()
+            .map(PortBridge::poll)
+            .unwrap_or_default()
     }
 
     fn is_running(&self) -> bool {
         self.running
+    }
+
+    fn bridge_endpoint(&self) -> Option<String> {
+        self.bridge_endpoint.clone()
+    }
+
+    fn status_message(&self) -> Option<String> {
+        self.last_error.clone()
     }
 }
 
@@ -164,7 +225,7 @@ pub fn describe_com_port(
         note.push_str(&format!(" Type: {kind}."));
     }
     note.push_str(
-        " Passive sniff still requires a signed filter driver; selection and waveform lanes work without it.",
+        " Use Bridge mode to capture (opens COM + local TCP). Passive sniff needs a signed filter driver.",
     );
     (name, note)
 }
@@ -195,7 +256,6 @@ fn discover_host_ports() -> Vec<SerialPortInfo> {
         out.push(SerialPortInfo {
             id: port.port_name,
             name,
-            // Listing never opens the handle, so busy is unknown here.
             busy: false,
             note,
         });
@@ -206,8 +266,6 @@ fn discover_host_ports() -> Vec<SerialPortInfo> {
 
 #[cfg(not(target_os = "windows"))]
 fn discover_host_ports() -> Vec<SerialPortInfo> {
-    // WindowsBackend is only selected by active_backend() on Windows. Keep an
-    // empty discover path so the module compiles in Linux CI.
     Vec::new()
 }
 
@@ -223,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn describe_includes_usb_ids_without_claiming_passive() {
+    fn describe_includes_usb_ids_and_bridge_hint() {
         let (name, note) = describe_com_port(
             "COM5",
             "USB serial",
@@ -235,7 +293,7 @@ mod tests {
         assert_eq!(name, "CP210x USB to UART Bridge (COM5)");
         assert!(note.contains("VID:10C4"));
         assert!(note.contains("PID:EA60"));
-        assert!(note.contains("without opening"));
+        assert!(note.contains("Bridge mode"));
         assert!(note.contains("filter driver"));
     }
 }
